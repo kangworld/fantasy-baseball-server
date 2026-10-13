@@ -27,6 +27,24 @@ public class PlayerDaoJdbc implements PlayerDao {
 
     private static final RowMapper<PlayerSummary> PLAYER_SUMMARY_ROW_MAPPER = new PlayerSummaryRowMapper();
 
+    private static final String PLAYER_SUMMARY_SQL = """
+                select
+                    p.player_id,
+                    p.player_name,
+                    p.player_type,
+                    p.position,
+                    p.team_code,
+                    p.team_updated_at,
+                    pp.cost,
+                    pp.point,
+                    pp.avg_point,
+                    pi.img_path as img_path
+                from player p
+                join player_profile pp on pp.player_id = p.player_id
+                left join player_image pi on pi.player_id = p.player_id
+                where pp.date_id = :dateId
+                """;
+
     private final NamedParameterJdbcTemplate namedParameterJdbcTemplate;
 
     @Override
@@ -69,24 +87,7 @@ public class PlayerDaoJdbc implements PlayerDao {
 
     @Override
     public List<PlayerSummary> findSummaries(PlayerSearchCondition condition) {
-        StringBuilder sql = new StringBuilder("""
-                select
-                    p.player_id,
-                    p.player_name,
-                    p.player_type,
-                    p.position,
-                    p.team_code,
-                    p.team_updated_at,
-                    pp.cost,
-                    pp.point,
-                    pp.avg_point,
-                    pi.img_path as img_path
-                from player p
-                join player_profile pp on pp.player_id = p.player_id
-                left join player_image pi on pi.player_id = p.player_id
-                where pp.date_id = :dateId
-                  and p.status = :status
-                """);
+        StringBuilder sql = new StringBuilder(PLAYER_SUMMARY_SQL + " and p.status = :status");
 
         MapSqlParameterSource parameters = new MapSqlParameterSource()
                 .addValue("dateId", condition.getDateId())
@@ -118,30 +119,31 @@ public class PlayerDaoJdbc implements PlayerDao {
         if (playerIds.isEmpty())
             return List.of();
 
-        String sql = """
-                select
-                    p.player_id,
-                    p.player_name,
-                    p.player_type,
-                    p.position,
-                    p.team_code,
-                    p.team_updated_at,
-                    pp.cost,
-                    pp.point,
-                    pp.avg_point,
-                    pi.img_path as img_path
-                from player p
-                join player_profile pp on pp.player_id = p.player_id
-                left join player_image pi on pi.player_id = p.player_id
-                where pp.date_id = :dateId
-                  and p.status = :status
-                  and p.player_id in (:playerIds)
+        String sql = PLAYER_SUMMARY_SQL + """
+                and p.status = :status
+                and p.player_id in (:playerIds)
                 order by p.player_id asc
                 """;
-
         MapSqlParameterSource parameters = new MapSqlParameterSource()
                 .addValue("dateId", dateId)
                 .addValue("status", PlayerStatus.ACTIVE.name())
+                .addValue("playerIds", playerIds);
+
+        return namedParameterJdbcTemplate.query(sql, parameters, PLAYER_SUMMARY_ROW_MAPPER);
+    }
+
+    @Override
+    public List<PlayerSummary> findSavedRosterSummaries(int dateId, Set<Long> playerIds) {
+        if (playerIds.isEmpty())
+            return List.of();
+
+        // 현재 상태로 거르면 비활성화된 선수의 기록과 경기 잠금 정보가 사라진다.
+        String sql = PLAYER_SUMMARY_SQL + """
+                and p.player_id in (:playerIds)
+                order by p.player_id asc
+                """;
+        MapSqlParameterSource parameters = new MapSqlParameterSource()
+                .addValue("dateId", dateId)
                 .addValue("playerIds", playerIds);
 
         return namedParameterJdbcTemplate.query(sql, parameters, PLAYER_SUMMARY_ROW_MAPPER);

@@ -1,7 +1,6 @@
 package com.kangworld.fantasybaseball.rank.service.impl;
 
 import java.time.LocalDate;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -16,10 +15,10 @@ import com.kangworld.fantasybaseball.point.model.PlayerGamePoint;
 import com.kangworld.fantasybaseball.rank.service.dto.ScoreboardBreakdownResponse;
 import com.kangworld.fantasybaseball.rank.service.dto.ScoreboardBreakdownResponse.Game;
 import com.kangworld.fantasybaseball.rank.service.dto.ScoreboardBreakdownResponse.Player;
+import com.kangworld.fantasybaseball.roster.RosterConstants;
 import com.kangworld.fantasybaseball.roster.dao.RosterDao;
 import com.kangworld.fantasybaseball.roster.dao.RosterPlayerDao;
 import com.kangworld.fantasybaseball.roster.model.RosterPlayer;
-import com.kangworld.fantasybaseball.roster.service.RosterLineupRules;
 
 import lombok.RequiredArgsConstructor;
 
@@ -30,7 +29,6 @@ class ScoreboardBreakdownService {
     private final RosterDao rosterDao;
     private final RosterPlayerDao rosterPlayerDao;
     private final PlayerDailyPointDao playerDailyPointDao;
-    private final RosterLineupRules lineupRules;
 
     Optional<ScoreboardBreakdownResponse> find(long memberId, LocalDate settlementDate, int rankedPoint) {
         LocalDate gameDate = settlementDate.minusDays(1);
@@ -49,9 +47,7 @@ class ScoreboardBreakdownService {
                 .findGamePointsByPlayerIds(settlementDateId, playerIds).stream()
                 .collect(Collectors.groupingBy(PlayerGamePoint::playerId));
         List<Player> players = rosterPlayers.stream()
-                .sorted(Comparator
-                        .comparingInt((RosterPlayer player) -> lineupRules.getDisplayOrder(player.getRosterPosition()))
-                        .thenComparingInt(RosterPlayer::getPositionOrder))
+                .sorted(RosterConstants.PLAYER_ORDER)
                 .map(player -> toPlayer(player, pointsByPlayer.getOrDefault(player.getPlayerId(), List.of())))
                 .toList();
         int rawPoint = players.stream().mapToInt(Player::point).sum();

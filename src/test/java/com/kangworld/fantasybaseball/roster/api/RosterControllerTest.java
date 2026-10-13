@@ -2,14 +2,19 @@ package com.kangworld.fantasybaseball.roster.api;
 
 import static com.kangworld.fantasybaseball.support.AuthTestCookies.accessTokenCookie;
 import static com.kangworld.fantasybaseball.support.AuthTestCookies.trustedOrigin;
+import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.not;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.BDDMockito.given;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -19,6 +24,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -26,18 +32,24 @@ import java.util.stream.IntStream;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
-import org.springframework.test.context.jdbc.Sql;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import org.springframework.transaction.annotation.Transactional;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fasterxml.jackson.databind.util.RawValue;
 import com.kangworld.fantasybaseball.auth.token.JwtAccessTokenFactory;
 import com.kangworld.fantasybaseball.common.date.DateIds;
 import com.kangworld.fantasybaseball.external.kbo.model.KboGameStatus;
@@ -45,22 +57,27 @@ import com.kangworld.fantasybaseball.external.kbo.model.KboScheduleGame;
 import com.kangworld.fantasybaseball.external.kbo.service.KboScheduleFetchService;
 import com.kangworld.fantasybaseball.game.service.GameService;
 import com.kangworld.fantasybaseball.game.service.dto.PlayerRecordResponse;
+import com.kangworld.fantasybaseball.player.dao.PlayerDao;
+import com.kangworld.fantasybaseball.player.model.Player;
 import com.kangworld.fantasybaseball.player.model.PlayerPosition;
+import com.kangworld.fantasybaseball.player.model.PlayerProfile;
+import com.kangworld.fantasybaseball.player.model.PlayerStatus;
 import com.kangworld.fantasybaseball.player.model.PlayerType;
+import com.kangworld.fantasybaseball.point.dao.PlayerProfilePointDao;
 import com.kangworld.rediscore.lock.RedisLock;
 import com.kangworld.rediscore.lock.RedisLockManager;
+
+import jakarta.servlet.http.Cookie;
 
 @SpringBootTest
 @AutoConfigureMockMvc
 @ActiveProfiles("test")
-@Sql(statements = {
-        "delete from roster_player",
-        "delete from roster",
-        "delete from player_profile",
-        "delete from player"
-}, executionPhase = Sql.ExecutionPhase.BEFORE_TEST_METHOD)
+@Transactional
 class RosterControllerTest {
 
+    private static final int FIRST_PITCHER = 0;
+    private static final int CATCHER = 5;
+    private static final int DESIGNATED_HITTER = 13;
     private static final ZoneId SEOUL_ZONE_ID = ZoneId.of("Asia/Seoul");
     private static final LocalDate ROSTER_DATE = LocalDate.of(2026, 5, 4);
     private static final LocalDateTime ROSTER_NOW = LocalDateTime.of(2026, 5, 4, 12, 0);
@@ -69,7 +86,10 @@ class RosterControllerTest {
     private MockMvc mockMvc;
 
     @Autowired
-    private JdbcTemplate jdbcTemplate;
+    private PlayerDao playerDao;
+
+    @Autowired
+    private PlayerProfilePointDao playerProfilePointDao;
 
     @Autowired
     private JwtAccessTokenFactory jwtAccessTokenFactory;
@@ -98,6 +118,7 @@ class RosterControllerTest {
         given(scheduleFetchService.fetchFresh(ROSTER_DATE)).willReturn(List.of());
     }
 
+    /** 인증 정보가 없는 요청에는 회원의 로스터를 노출하지 않는다. */
     @Test
     void rosters_me는_accessToken이_없으면_401을_반환한다() throws Exception {
         // given
@@ -114,6 +135,7 @@ class RosterControllerTest {
                 .andExpect(jsonPath("$.data").doesNotExist());
     }
 
+    /** 허용하지 않은 출처에서 보낸 요청은 쿠키가 있어도 거절한다. */
     @Test
     void rosters_me는_허용되지_않은_referer이면_403을_반환한다() throws Exception {
         String accessToken = jwtAccessTokenFactory.create(1L, "USER");
@@ -129,6 +151,7 @@ class RosterControllerTest {
                 .andExpect(jsonPath("$.message").value("허용되지 않은 요청 출처입니다."));
     }
 
+    /** 화면에서 제출 가능한 명단을 구성하도록 비용 한도와 포지션별 정원을 제공한다. */
     @Test
     void rosters_config는_라인업_보드_구성에_필요한_로스터_규칙을_반환한다() throws Exception {
         // when then
@@ -137,12 +160,194 @@ class RosterControllerTest {
                 .andExpect(jsonPath("$.data.slotCount").doesNotExist())
                 .andExpect(jsonPath("$.data.costLimit").value(40))
                 .andExpect(jsonPath("$.data.positions.length()").value(10))
-                .andExpect(jsonPath("$.data.positions[0].rosterPosition").value("P"))
-                .andExpect(jsonPath("$.data.positions[0].count").value(5))
-                .andExpect(jsonPath("$.data.positions[1].rosterPosition").value("C"))
-                .andExpect(jsonPath("$.data.positions[9].rosterPosition").value("DH"));
+                .andExpect(jsonPath("$.data.positions[*].rosterPosition",
+                        contains("P", "C", "B1", "B2", "B3", "SS", "LF", "CF", "RF", "DH")))
+                .andExpect(jsonPath("$.data.positions[*].count",
+                        contains(5, 1, 1, 1, 1, 1, 1, 1, 1, 1)));
     }
 
+    private static List<String> malformedBodies() {
+        return List.of(
+                "{\"players\":null}",
+                "{\"players\":[]}",
+                "{\"players\":[null]}",
+                "{\"players\":[{}]}",
+                "{\"players\":[{\"rosterPosition\":\"P\",\"positionOrder\":0,\"playerId\":1}]}",
+                "{\"players\":[{\"rosterPosition\":\"P\",\"positionOrder\":1,\"playerId\":0}]}",
+                "{\"version\":-1,\"players\":[{\"rosterPosition\":\"P\",\"positionOrder\":1,\"playerId\":1}]}",
+                "{\"players\":[{\"rosterPosition\":\"INVALID\",\"positionOrder\":1,\"playerId\":1}]}",
+                "{\"players\":[");
+    }
+
+    /** 등록할 명단이 비었거나 요청값이 잘못되면 회원 잠금을 잡기 전에 거절한다. */
+    @ParameterizedTest
+    @MethodSource("malformedBodies")
+    void rosters_me는_잘못된_등록_요청을_편성_검사_전에_거절한다(String body) throws Exception {
+        assertMalformedBodyRejected(post("/api/rosters/me"), body);
+    }
+
+    /** 수정할 명단이 없어도 요청 본문에 오류가 있으면 404보다 400을 먼저 반환한다. */
+    @ParameterizedTest
+    @MethodSource("malformedBodies")
+    void rosters_me는_잘못된_수정_요청을_명단_조회_전에_거절한다(String body) throws Exception {
+        assertMalformedBodyRejected(put("/api/rosters/me"), body);
+    }
+
+    private void assertMalformedBodyRejected(MockHttpServletRequestBuilder request, String body) throws Exception {
+        var cookie = accessTokenCookie(jwtAccessTokenFactory.create(1L, "USER"));
+        mockMvc.perform(request.cookie(cookie).with(trustedOrigin())
+                        .contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value(400))
+                .andExpect(jsonPath("$.message").isNotEmpty())
+                .andExpect(jsonPath("$.message", not(containsString("INVALID"))))
+                .andExpect(jsonPath("$.data").doesNotExist());
+        verifyNoInteractions(redisLockManager, scheduleFetchService);
+    }
+
+    private static List<Arguments> invalidRosterFields() {
+        return List.of(
+                Arguments.of("rosterPosition", "0"),
+                Arguments.of("rosterPosition", "\"0\""),
+                Arguments.of("positionOrder", "1.9"),
+                Arguments.of("positionOrder", "1e0"),
+                Arguments.of("positionOrder", "2147483648"),
+                Arguments.of("playerId", "106.9"),
+                Arguments.of("playerId", "106e0"),
+                Arguments.of("playerId", "9223372036854775808"),
+                Arguments.of("version", "0.9"),
+                Arguments.of("version", "0e0"),
+                Arguments.of("version", "9223372036854775808"),
+                Arguments.of("version", "\"\""),
+                Arguments.of("version", "\"   \""));
+    }
+
+    /** 포지션이나 정수 표기가 잘못된 등록 요청은 선수나 자리를 임의로 바꾸지 않고 거절한다. */
+    @ParameterizedTest
+    @MethodSource("invalidRosterFields")
+    void rosters_me는_표기가_잘못된_등록_요청을_잠금_전에_거절한다(String field, String value) throws Exception {
+        insertRosterPlayers(defaultPlayerIds());
+        var cookie = accessTokenCookie(jwtAccessTokenFactory.create(1L, "USER"));
+        String body = requestWithRawField(field, value);
+
+        mockMvc.perform(post("/api/rosters/me").cookie(cookie).with(trustedOrigin())
+                        .contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value(400))
+                .andExpect(jsonPath("$.message").value("요청 본문의 형식이 올바르지 않습니다."))
+                .andExpect(jsonPath("$.data").doesNotExist());
+        verifyNoInteractions(redisLockManager, scheduleFetchService);
+    }
+
+    /** 잘못된 값을 자동으로 변환해 수정하면 기존 선수 14명이 모두 바뀔 수 있다. */
+    @ParameterizedTest
+    @MethodSource("invalidRosterFields")
+    void rosters_me는_표기가_잘못된_수정을_잠금_전에_거절하고_명단과_버전을_유지한다(
+            String field, String value) throws Exception {
+        insertRosterPlayers(defaultPlayerIds());
+        var cookie = registerReplacementLineup();
+        String body = requestWithRawField(field, value);
+        clearInvocations(redisLockManager, scheduleFetchService);
+
+        mockMvc.perform(put("/api/rosters/me").cookie(cookie).with(trustedOrigin())
+                        .contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value(400))
+                .andExpect(jsonPath("$.message").value("요청 본문의 형식이 올바르지 않습니다."))
+                .andExpect(jsonPath("$.data").doesNotExist());
+
+        verifyNoInteractions(redisLockManager, scheduleFetchService);
+        assertReplacementLineupUnchanged(cookie);
+    }
+
+    private String requestWithRawField(String field, String value) {
+        ObjectNode body = objectMapper.valueToTree(rosterRequest(defaultPlayerIds()));
+        body.put("version", 0);
+        // 지수 표기와 문자열 따옴표를 보존하려고 한 필드만 원문 그대로 넣는다.
+        ObjectNode target = field.equals("version") ? body : (ObjectNode) body.path("players").get(CATCHER);
+        target.putRawValue(field, new RawValue(value));
+
+        return body.toString();
+    }
+
+    private Cookie registerReplacementLineup() throws Exception {
+        insertRosterPlayers(replacementPlayerIds());
+        var cookie = accessTokenCookie(jwtAccessTokenFactory.create(1L, "USER"));
+        mockMvc.perform(post("/api/rosters/me").cookie(cookie).with(trustedOrigin())
+                        .contentType(MediaType.APPLICATION_JSON).content(versionedRequest(replacementPlayerIds(), 0)))
+                .andExpect(status().isCreated());
+
+        return cookie;
+    }
+
+    private void assertReplacementLineupUnchanged(Cookie cookie) throws Exception {
+        mockMvc.perform(get("/api/rosters/me").cookie(cookie).param("date", ROSTER_DATE.toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.version").value(0))
+                .andExpect(jsonPath("$.data.players[*].playerId", contains(
+                        201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214)));
+    }
+
+    /** 정수 문자열의 앞뒤 공백은 허용하되 문자열로 보낸 버전도 충돌 검사에 써야 한다. */
+    @Test
+    void rosters_me는_공백이_있는_정수_문자열을_읽고_이전_버전의_수정을_거절한다() throws Exception {
+        // given 첫 투수의 순번과 ID를 문자열로 보낸다.
+        insertRosterPlayers(defaultPlayerIds());
+        var cookie = accessTokenCookie(jwtAccessTokenFactory.create(1L, "USER"));
+        ObjectNode body = objectMapper.valueToTree(rosterRequest(defaultPlayerIds()));
+        ObjectNode firstPitcher = (ObjectNode) body.path("players").get(FIRST_PITCHER);
+        firstPitcher.put("positionOrder", " 1 ").put("playerId", " 101 ");
+        body.put("version", " 0 ");
+
+        // when 등록과 첫 수정에는 버전 0을 쓸 수 있다.
+        mockMvc.perform(post("/api/rosters/me").cookie(cookie).with(trustedOrigin())
+                        .contentType(MediaType.APPLICATION_JSON).content(body.toString()))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.data.players[0].playerId").value(101))
+                .andExpect(jsonPath("$.data.players[0].positionOrder").value(1));
+        mockMvc.perform(put("/api/rosters/me").cookie(cookie).with(trustedOrigin())
+                        .contentType(MediaType.APPLICATION_JSON).content(body.toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.version").value(1));
+
+        // then 같은 요청을 다시 보내면 이미 쓴 버전이므로 거절한다.
+        mockMvc.perform(put("/api/rosters/me").cookie(cookie).with(trustedOrigin())
+                        .contentType(MediaType.APPLICATION_JSON).content(body.toString()))
+                .andExpect(status().isConflict());
+    }
+
+    /** 버전을 생략하거나 null로 보내는 구버전 클라이언트도 최초 수정 이후 계속 저장할 수 있다. */
+    @Test
+    void rosters_me는_버전을_생략하거나_null로_보내면_저장된_버전을_이어_쓴다() throws Exception {
+        // given 최초 저장 버전은 0이다.
+        insertRosterPlayers(defaultPlayerIds());
+        var cookie = accessTokenCookie(jwtAccessTokenFactory.create(1L, "USER"));
+        ObjectNode body = objectMapper.valueToTree(rosterRequest(defaultPlayerIds()));
+        body.putNull("version");
+        mockMvc.perform(post("/api/rosters/me").cookie(cookie).with(trustedOrigin())
+                        .contentType(MediaType.APPLICATION_JSON).content(body.toString()))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.data.version").value(0));
+
+        // when 첫 수정으로 버전을 1까지 올린다.
+        mockMvc.perform(put("/api/rosters/me").cookie(cookie).with(trustedOrigin())
+                        .contentType(MediaType.APPLICATION_JSON).content(versionedRequest(defaultPlayerIds(), 0)))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.version").value(1));
+
+        // then null과 생략 모두 최신 버전을 기준으로 한 번씩 갱신한다.
+        mockMvc.perform(put("/api/rosters/me").cookie(cookie).with(trustedOrigin())
+                        .contentType(MediaType.APPLICATION_JSON).content(body.toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.version").value(2));
+        body.remove("version");
+        mockMvc.perform(put("/api/rosters/me").cookie(cookie).with(trustedOrigin())
+                        .contentType(MediaType.APPLICATION_JSON).content(body.toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.version").value(3));
+    }
+
+    /** 유효한 명단을 제출하면 경기일과 14명의 배치가 응답에 담긴다. */
     @Test
     void rosters_me는_로스터를_제출한다() throws Exception {
         // given
@@ -165,6 +370,7 @@ class RosterControllerTest {
                 .andExpect(jsonPath("$.data.players[0].playerId").value(101));
     }
 
+    /** 제출한 명단을 같은 날짜로 다시 조회했을 때 선수 배치가 유지돼야 한다. */
     @Test
     void rosters_me는_제출한_로스터를_조회한다() throws Exception {
         // given
@@ -185,6 +391,26 @@ class RosterControllerTest {
                 .andExpect(jsonPath("$.data.players.length()").value(14));
     }
 
+    /** 조회 날짜를 해석할 수 없으면 입력값을 응답에 넣지 않고 400을 반환한다. */
+    @ParameterizedTest
+    @ValueSource(strings = {"invalid-date", "2026-02-29"})
+    void rosters_me는_잘못된_조회_날짜를_노출하지_않고_거절한다(String date) throws Exception {
+        // given 인증을 통과한 회원이 형식에 맞지 않거나 달력에 없는 날짜를 보낸다.
+        Cookie cookie = accessTokenCookie(jwtAccessTokenFactory.create(1L, "USER"));
+
+        // when
+        var result = mockMvc.perform(get("/api/rosters/me").cookie(cookie).param("date", date));
+
+        // then 오류 응답 어디에도 원래 입력값이 남지 않아야 한다.
+        result.andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code").value(400))
+                .andExpect(jsonPath("$.status").value("BAD_REQUEST"))
+                .andExpect(jsonPath("$.message").value("요청값의 형식이 올바르지 않습니다."))
+                .andExpect(jsonPath("$.data").doesNotExist())
+                .andExpect(content().string(not(containsString(date))));
+    }
+
+    /** 미제출 상태를 빈 명단과 구분할 수 있도록 로스터를 null로 반환한다. */
     @Test
     void rosters_me는_로스터가_없으면_data_null을_반환한다() throws Exception {
         // given
@@ -198,6 +424,7 @@ class RosterControllerTest {
                 .andExpect(jsonPath("$.data").doesNotExist());
     }
 
+    /** 내 선수 기록을 조회할 때는 제출한 명단의 선수 ID로 조회 범위를 한정한다. */
     @Test
     void rosters_me_playerRecords는_제출_로스터_선수들의_기록을_반환한다() throws Exception {
         // given
@@ -222,6 +449,7 @@ class RosterControllerTest {
                 .andExpect(jsonPath("$.data[0].playerType").value("BATTER"));
     }
 
+    /** 명단이 없으면 외부 기록을 조회하지 않고 빈 목록을 반환한다. */
     @Test
     void rosters_me_playerRecords는_제출_로스터가_없으면_빈_배열을_반환한다() throws Exception {
         // given
@@ -237,6 +465,7 @@ class RosterControllerTest {
         verifyNoInteractions(gameService);
     }
 
+    /** 새 명단으로 교체하면 이전 선수가 남아 있지 않아야 한다. */
     @Test
     void rosters_me는_기존_로스터를_전체_교체한다() throws Exception {
         // given
@@ -263,7 +492,7 @@ class RosterControllerTest {
 
     /** 오래된 버전으로 저장하면 409를 반환하고 먼저 저장한 로스터를 보존한다. */
     @Test
-    void staleVersionReturnsConflictAndKeepsTheWinningLineup() throws Exception {
+    void rosters_me는_오래된_버전의_수정을_거절하고_먼저_저장한_명단을_유지한다() throws Exception {
         List<Long> original = defaultPlayerIds();
         List<Long> changed = replacementPlayerIds();
         insertRosterPlayers(original);
@@ -297,6 +526,53 @@ class RosterControllerTest {
                 .andExpect(jsonPath("$.data.version").value(2));
     }
 
+    /** 아직 명단을 제출하지 않았더라도 중복 선수 오류가 명단 조회보다 우선한다. */
+    @Test
+    void rosters_me는_수정할_명단이_없어도_선수_중복을_먼저_알린다() throws Exception {
+        // given 등록된 명단 없이 같은 선수를 투수와 지명타자 자리에 넣는다.
+        List<Long> players = defaultPlayerIds();
+        players.set(DESIGNATED_HITTER, players.get(FIRST_PITCHER));
+        var cookie = accessTokenCookie(jwtAccessTokenFactory.create(1L, "USER"));
+
+        // when & then 명단을 찾을 수 없다는 응답 대신 중복 사유를 돌려준다.
+        mockMvc.perform(put("/api/rosters/me").cookie(cookie).with(trustedOrigin())
+                        .contentType(MediaType.APPLICATION_JSON).content(versionedRequest(players, 0)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("같은 선수는 중복 등록할 수 없습니다."));
+
+        verifyNoInteractions(scheduleFetchService);
+    }
+
+    /** 포지션이 맞지 않는 수정 요청은 거절하고 기존 명단과 버전을 보존한다. */
+    @Test
+    void rosters_me는_포지션이_잘못된_수정을_거절하고_명단과_버전을_유지한다() throws Exception {
+        // given 정상 명단을 등록한 뒤 포수와 지명타자의 자리를 바꾼다.
+        List<Long> players = defaultPlayerIds();
+        insertRosterPlayers(players);
+        var cookie = accessTokenCookie(jwtAccessTokenFactory.create(1L, "USER"));
+        mockMvc.perform(post("/api/rosters/me").cookie(cookie).with(trustedOrigin())
+                        .contentType(MediaType.APPLICATION_JSON).content(versionedRequest(players, 0)))
+                .andExpect(status().isCreated());
+
+        List<Long> changed = new ArrayList<>(players);
+        Collections.swap(changed, CATCHER, DESIGNATED_HITTER);
+
+        // when 지명타자를 포수 자리에 넣으면 편성 오류가 발생한다.
+        mockMvc.perform(put("/api/rosters/me").cookie(cookie).with(trustedOrigin())
+                        .contentType(MediaType.APPLICATION_JSON).content(versionedRequest(changed, 0)))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("로스터 포지션에 등록할 수 없는 선수 포지션입니다."));
+
+        // then 재조회하면 처음 등록한 두 선수가 제자리에 있어야 한다.
+        mockMvc.perform(get("/api/rosters/me").cookie(cookie).param("date", ROSTER_DATE.toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.version").value(0))
+                .andExpect(jsonPath("$.data.players[%d].playerId", CATCHER)
+                        .value(players.get(CATCHER).intValue()))
+                .andExpect(jsonPath("$.data.players[%d].playerId", DESIGNATED_HITTER)
+                        .value(players.get(DESIGNATED_HITTER).intValue()));
+    }
+
     private String versionedRequest(List<Long> playerIds, long version) throws Exception {
         Map<String, Object> request = new HashMap<>(rosterRequest(playerIds));
         request.put("version", version);
@@ -304,12 +580,13 @@ class RosterControllerTest {
         return objectMapper.writeValueAsString(request);
     }
 
+    /** 한 선수가 두 자리를 차지하면 포지션 검사보다 선수 중복 오류가 우선이다. */
     @Test
     void rosters_me는_중복_선수를_거절한다() throws Exception {
         // given
         insertRosterPlayers(defaultPlayerIds());
         List<Long> playerIds = defaultPlayerIds();
-        playerIds.set(13, playerIds.get(0));
+        playerIds.set(DESIGNATED_HITTER, playerIds.get(FIRST_PITCHER));
 
         String accessToken = jwtAccessTokenFactory.create(1L, "USER");
         String requestBody = objectMapper.writeValueAsString(rosterRequest(playerIds));
@@ -326,11 +603,11 @@ class RosterControllerTest {
                 .andExpect(jsonPath("$.data").doesNotExist());
     }
 
+    /** 당일 선수 비용의 합이 한도를 넘으면 명단을 등록할 수 없다. */
     @Test
     void rosters_me는_비용_제한을_초과하면_거절한다() throws Exception {
         // given
-        insertRosterPlayers(defaultPlayerIds());
-        jdbcTemplate.update("update player_profile set cost = 3");
+        insertRosterPlayers(defaultPlayerIds(), 3);
 
         String accessToken = jwtAccessTokenFactory.create(1L, "USER");
         String requestBody = objectMapper.writeValueAsString(rosterRequest(defaultPlayerIds()));
@@ -344,13 +621,13 @@ class RosterControllerTest {
                 .andExpect(jsonPath("$.message").value("로스터 비용 제한을 초과했습니다."));
     }
 
+    /** 포수와 투수의 자리를 바꿔 보내도 선수 유형 검사를 우회할 수 없다. */
     @Test
     void rosters_me는_라인업_칸에_맞지_않는_선수를_거절한다() throws Exception {
         // given
         insertRosterPlayers(defaultPlayerIds());
         List<Long> playerIds = defaultPlayerIds();
-        playerIds.set(0, 106L);
-        playerIds.set(5, 101L);
+        Collections.swap(playerIds, FIRST_PITCHER, CATCHER);
 
         String accessToken = jwtAccessTokenFactory.create(1L, "USER");
         String requestBody = objectMapper.writeValueAsString(rosterRequest(playerIds));
@@ -362,6 +639,55 @@ class RosterControllerTest {
                         .content(requestBody))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.message").value("로스터 포지션에 등록할 수 없는 선수 유형입니다."));
+    }
+
+    /** 이미 명단을 냈다면 새 선수의 당일 프로필이 없어도 중복 제출을 먼저 알린다. */
+    @Test
+    void rosters_me는_새_선수의_프로필_오류보다_재등록_충돌을_먼저_알린다() throws Exception {
+        var cookie = registerReplacementLineup();
+        playerDao.upsertAll(rosterPlayers(defaultPlayerIds()));
+        clearInvocations(scheduleFetchService);
+
+        mockMvc.perform(post("/api/rosters/me").cookie(cookie).with(trustedOrigin())
+                        .contentType(MediaType.APPLICATION_JSON).content(versionedRequest(defaultPlayerIds(), 0)))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.message").value("이미 제출된 로스터가 있습니다."));
+
+        verifyNoInteractions(scheduleFetchService);
+        assertReplacementLineupUnchanged(cookie);
+    }
+
+    /** 등록 전에 수정하면 선수 프로필을 확인하기 전에 수정할 명단이 없다고 알려야 한다. */
+    @Test
+    void rosters_me는_선수의_프로필_오류보다_수정할_명단이_없음을_먼저_알린다() throws Exception {
+        playerDao.upsertAll(rosterPlayers(defaultPlayerIds()));
+        var cookie = accessTokenCookie(jwtAccessTokenFactory.create(1L, "USER"));
+
+        mockMvc.perform(put("/api/rosters/me").cookie(cookie).with(trustedOrigin())
+                        .contentType(MediaType.APPLICATION_JSON).content(versionedRequest(defaultPlayerIds(), 0)))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.message").value("수정할 로스터가 없습니다."));
+
+        verifyNoInteractions(scheduleFetchService);
+        mockMvc.perform(get("/api/rosters/me").cookie(cookie).param("date", ROSTER_DATE.toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data").doesNotExist());
+    }
+
+    /** 일정을 확인할 수 없으면 잠긴 선수를 교체할 위험이 있어 기존 명단과 버전을 유지한다. */
+    @Test
+    void rosters_me는_수정할_때_일정_조회에_실패하면_503을_반환하고_기존_명단을_유지한다() throws Exception {
+        insertRosterPlayers(defaultPlayerIds());
+        var cookie = registerReplacementLineup();
+        given(scheduleFetchService.fetchFresh(ROSTER_DATE)).willThrow(new IllegalStateException("일정 누락"));
+
+        mockMvc.perform(put("/api/rosters/me").cookie(cookie).with(trustedOrigin())
+                        .contentType(MediaType.APPLICATION_JSON).content(versionedRequest(defaultPlayerIds(), 0)))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.code").value(503))
+                .andExpect(jsonPath("$.message").value("경기 일정을 확인할 수 없습니다. 잠시 뒤 다시 시도해 주세요."));
+
+        assertReplacementLineupUnchanged(cookie);
     }
 
     /** 일정 조회에 실패하면 로스터 제출을 거절하고, 로스터가 저장되지 않아야 한다. */
@@ -418,6 +744,7 @@ class RosterControllerTest {
                 .andExpect(status().isBadRequest());
     }
 
+    /** 경기가 시작된 팀의 선수를 뒤늦게 명단에 추가할 수 없다. */
     @Test
     void rosters_me는_이미_시작한_경기의_선수를_제출할_수_없다() throws Exception {
         // given
@@ -437,12 +764,13 @@ class RosterControllerTest {
                 .andExpect(jsonPath("$.data").doesNotExist());
     }
 
+    /** 잠긴 선수를 그대로 두면 아직 경기 전인 선수는 교체할 수 있다. */
     @Test
     void rosters_me는_이미_시작한_경기의_선수가_그대로_남아있으면_수정한다() throws Exception {
         // given
         List<Long> firstPlayerIds = defaultPlayerIds();
         List<Long> secondPlayerIds = replacementPlayerIds();
-        secondPlayerIds.set(0, firstPlayerIds.get(0));
+        secondPlayerIds.set(FIRST_PITCHER, firstPlayerIds.get(FIRST_PITCHER));
 
         insertRosterPlayers(firstPlayerIds);
         insertRosterPlayers(replacementPlayerIds());
@@ -465,12 +793,13 @@ class RosterControllerTest {
                 .andExpect(jsonPath("$.data.players[1].playerId").value(202));
     }
 
+    /** 경기가 시작되면 해당 팀의 선수를 다른 선수로 교체할 수 없다. */
     @Test
     void rosters_me는_이미_시작한_경기의_선수를_교체하면_거절한다() throws Exception {
         // given
         List<Long> playerIds = defaultPlayerIds();
         List<Long> movedPlayerIds = defaultPlayerIds();
-        movedPlayerIds.set(0, replacementPlayerIds().get(0));
+        movedPlayerIds.set(FIRST_PITCHER, replacementPlayerIds().get(FIRST_PITCHER));
 
         insertRosterPlayers(playerIds);
         insertRosterPlayers(replacementPlayerIds());
@@ -509,30 +838,43 @@ class RosterControllerTest {
     }
 
     private void insertRosterPlayers(List<Long> playerIds) {
-        String[] positions = {"P", "P", "P", "P", "P", "C", "B1", "B2", "B3", "SS", "LF", "CF", "RF", "DH"};
-        String[] types = {
-                "PITCHER", "PITCHER", "PITCHER", "PITCHER", "PITCHER",
-                "BATTER", "BATTER", "BATTER", "BATTER", "BATTER", "BATTER", "BATTER", "BATTER", "BATTER"
-        };
-        LocalDateTime now = ROSTER_NOW;
-        int dateId = DateIds.from(ROSTER_DATE);
+        insertRosterPlayers(playerIds, 1);
+    }
 
-        IntStream.range(0, playerIds.size()).forEach(index -> {
-            Long playerId = playerIds.get(index);
-            String teamCode = index == 0 ? "LG" : "KT";
-            jdbcTemplate.update("""
-                    insert into player (player_id, player_name, player_type, position, team_code, status, team_updated_at, created_at, updated_at)
-                    values (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """, playerId, "선수" + playerId, types[index], positions[index], teamCode, "ACTIVE", now, now, now);
-            jdbcTemplate.update("""
-                    insert into player_profile (date_id, player_id, cost, point, avg_point, created_at, updated_at)
-                    values (?, ?, ?, ?, ?, ?, ?)
-                    """, dateId, playerId, 1, 0, 0, now, now);
-        });
+    private void insertRosterPlayers(List<Long> playerIds, int cost) {
+        playerDao.upsertAll(rosterPlayers(playerIds));
+        playerProfilePointDao.insertAll(playerIds.stream().map(playerId -> PlayerProfile.builder()
+                .dateId(DateIds.from(ROSTER_DATE))
+                .playerId(playerId)
+                .cost(cost)
+                .createdAt(ROSTER_NOW)
+                .updatedAt(ROSTER_NOW)
+                .build()).toList());
+    }
+
+    private List<Player> rosterPlayers(List<Long> playerIds) {
+        List<Player> players = new ArrayList<>();
+        for (int index = 0; index < playerIds.size(); index++) {
+            long playerId = playerIds.get(index);
+            PlayerPosition position = rosterPosition(index);
+            players.add(Player.builder()
+                    .id(playerId)
+                    .name("선수" + playerId)
+                    .type(position == PlayerPosition.P ? PlayerType.PITCHER : PlayerType.BATTER)
+                    .position(position)
+                    .teamCode(index == FIRST_PITCHER ? "LG" : "KT")
+                    .status(PlayerStatus.ACTIVE)
+                    .teamUpdatedAt(ROSTER_NOW)
+                    .createdAt(ROSTER_NOW)
+                    .updatedAt(ROSTER_NOW)
+                    .build());
+        }
+
+        return players;
     }
 
     private PlayerPosition rosterPosition(int index) {
-        if (index < 5)
+        if (index < CATCHER)
             return PlayerPosition.P;
 
         return List.of(
@@ -545,11 +887,11 @@ class RosterControllerTest {
                 PlayerPosition.CF,
                 PlayerPosition.RF,
                 PlayerPosition.DH
-        ).get(index - 5);
+        ).get(index - CATCHER);
     }
 
     private int positionOrder(int index) {
-        if (index < 5)
+        if (index < CATCHER)
             return index + 1;
 
         return 1;

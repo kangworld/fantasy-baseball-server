@@ -11,6 +11,7 @@ import com.kangworld.fantasybaseball.player.dao.PlayerDao;
 import com.kangworld.fantasybaseball.player.model.PlayerPosition;
 import com.kangworld.fantasybaseball.player.model.PlayerSummary;
 import com.kangworld.fantasybaseball.player.model.PlayerType;
+import com.kangworld.fantasybaseball.roster.RosterConstants;
 import com.kangworld.fantasybaseball.roster.dao.RosterDao;
 import com.kangworld.fantasybaseball.roster.dao.RosterPlayerDao;
 import com.kangworld.fantasybaseball.roster.exception.RosterAlreadyExistsException;
@@ -20,8 +21,6 @@ import com.kangworld.fantasybaseball.roster.exception.RosterValidationException;
 import com.kangworld.fantasybaseball.roster.exception.RosterVersionConflictException;
 import com.kangworld.fantasybaseball.roster.model.Roster;
 import com.kangworld.fantasybaseball.roster.model.RosterPlayer;
-import com.kangworld.fantasybaseball.roster.service.RosterLineupRules;
-import com.kangworld.fantasybaseball.roster.service.RosterLineupRules.RosterPositionRule;
 import com.kangworld.fantasybaseball.roster.service.RosterService;
 import com.kangworld.fantasybaseball.roster.service.dto.RosterPlayerRequest;
 import com.kangworld.fantasybaseball.roster.service.dto.RosterPlayerResponse;
@@ -36,7 +35,9 @@ import org.springframework.web.client.RestClientException;
 import java.time.DateTimeException;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
-import java.util.Comparator;
+import java.util.ArrayList;
+import java.util.EnumMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -54,7 +55,6 @@ public class RosterServiceImpl implements RosterService {
     private final KboScheduleFetchService scheduleFetchService;
     private final FantasyTime fantasyTime;
     private final GameService gameService;
-    private final RosterLineupRules rosterLineupRules;
 
     @Override
     @Transactional
@@ -63,17 +63,26 @@ public class RosterServiceImpl implements RosterService {
         LocalDate rosterDate = fantasyTime.now();
         int dateId = DateIds.from(rosterDate);
         LocalDateTime now = fantasyTime.getDateTime();
-        // 요청 자체가 잘못됐으면 기존 제출 여부보다 먼저 400으로 응답한다.
-        validateRequest(request.getPlayers());
 
+        List<RosterPlayerRequest> players = request.getPlayers();
+
+        // 이미 제출한 회원에게도 선수나 자리 중복 오류를 먼저 알린다.
+        Set<Long> playerIds = validateAndCollectPlayerIds(players);
+
+        // 이미 명단이 있으면 선수 프로필을 조회하기 전에 등록을 거절한다.
         if (rosterDao.findByMemberIdAndDateId(memberId, dateId).isPresent())
             throw new RosterAlreadyExistsException();
 
-        // 선수 존재 / 라인업 규칙 / 시작 경기 제한을 모두 통과한 뒤에만 roster row를 만든다.
-        Map<Long, PlayerSummary> playerSummaryById = getPlayerSummaries(dateId, getRequestedPlayerIds(request.getPlayers()));
-        validateLineup(request.getPlayers(), playerSummaryById);
-        validateStartedPlayerChange(rosterDate, Map.of(), playerSummaryById);
+        // 첫 등록에는 경기일 프로필이 있는 활성 선수만 넣을 수 있다.
+        List<PlayerSummary> summaries = playerDao.findSummariesByPlayerIds(dateId, playerIds);
 
+        // 편성이 잘못됐다면 외부 경기 일정을 조회하지 않는다.
+        Map<Long, PlayerSummary> playersById = validateAndIndexLineup(players, summaries);
+
+        // 첫 등록에는 이미 경기가 시작된 팀의 선수를 넣을 수 없다.
+        validateNoStartedPlayers(rosterDate, summaries);
+
+        // 명단과 각 선수의 등록 시각은 같은 요청 시각으로 기록한다.
         Roster roster = Roster.builder()
                 .memberId(memberId)
                 .dateId(dateId)
@@ -81,11 +90,16 @@ public class RosterServiceImpl implements RosterService {
                 .updatedAt(now)
                 .build();
 
+        // 명단을 먼저 저장해야 각 배치에 같은 로스터 ID를 부여할 수 있다.
         long rosterId = rosterDao.insert(roster);
-        List<RosterPlayer> rosterPlayers = toRosterPlayers(rosterId, request.getPlayers(), now);
+
+        // 요청 순서와 관계없이 각 선수의 포지션과 순번에 맞춰 배치한다.
+        List<RosterPlayer> rosterPlayers = toRosterPlayers(rosterId, players, now);
+
+        // 선수 배치 저장이 실패하면 명단 등록도 함께 취소한다.
         rosterPlayerDao.insertAll(rosterPlayers);
 
-        return toResponse(rosterId, roster.getVersion(), rosterDate, request.getPlayers(), playerSummaryById);
+        return toResponse(rosterId, roster.getVersion(), rosterDate, rosterPlayers, playersById);
     }
 
     @Override
@@ -95,36 +109,50 @@ public class RosterServiceImpl implements RosterService {
         LocalDate rosterDate = fantasyTime.now();
         int dateId = DateIds.from(rosterDate);
         LocalDateTime now = fantasyTime.getDateTime();
-        // 수정도 제출과 같은 요청 검증 순서를 사용해 잘못된 요청을 먼저 차단한다.
-        validateRequest(request.getPlayers());
 
+        List<RosterPlayerRequest> players = request.getPlayers();
+
+        // 수정할 명단의 존재 여부나 버전보다 요청 안의 중복을 먼저 확인한다.
+        Set<Long> playerIds = validateAndCollectPlayerIds(players);
+
+        // 제출한 명단이 있어야 수정 버전을 비교할 수 있다.
         Roster roster = rosterDao.findByMemberIdAndDateId(memberId, dateId)
                 .orElseThrow(RosterNotFoundException::new);
+
+        // 구버전 클라이언트가 버전을 생략하면 방금 읽은 버전을 기준으로 삼는다.
         long expectedVersion = request.getVersion() == null ? roster.getVersion() : request.getVersion();
         if (expectedVersion != roster.getVersion())
             throw new RosterVersionConflictException();
 
-        // 클라이언트는 14명 전체 라인업을 다시 보내므로 저장 전후의 시작 경기 선수 집합만 비교한다.
-        Map<Long, PlayerSummary> playerSummaryById = getPlayerSummaries(dateId, getRequestedPlayerIds(request.getPlayers()));
-        validateLineup(request.getPlayers(), playerSummaryById);
-
+        // 교체로 빠지는 선수까지 확인하려면 수정 전 명단이 필요하다.
         List<RosterPlayer> savedPlayers = rosterPlayerDao.findByRosterId(roster.getRosterId());
-        Map<Long, PlayerSummary> savedPlayerSummaryById = getPlayerSummaries(roster.getDateId(), getRosterPlayerIds(savedPlayers));
-        validateStartedPlayerChange(rosterDate, savedPlayerSummaryById, playerSummaryById);
 
-        List<RosterPlayer> rosterPlayers = toRosterPlayers(
-                roster.getRosterId(),
-                request.getPlayers(),
-                now);
+        // 등록 후 비활성화된 선수도 기존 명단의 경기 잠금 대상이다.
+        List<PlayerSummary> savedSummaries = loadSavedPlayerSummaries(dateId, savedPlayers);
 
+        // 새로 영입하는 선수에게만 현재의 활성 상태를 요구한다.
+        List<PlayerSummary> summaries = loadRequestedPlayerSummaries(dateId, playerIds, savedSummaries);
+
+        // 유지한 선수까지 포함해 전체 명단의 비용과 배치를 검사한다.
+        Map<Long, PlayerSummary> playersById = validateAndIndexLineup(players, summaries);
+
+        // 경기가 시작된 팀의 선수는 추가하거나 뺄 수 없다.
+        validateStartedPlayerChange(rosterDate, savedSummaries, summaries);
+
+        // 명단 전체를 교체하므로 기존 선수도 요청에 적힌 자리에 배치한다.
+        List<RosterPlayer> rosterPlayers = toRosterPlayers(roster.getRosterId(), players, now);
+
+        // 검증 중 다른 요청이 명단을 바꿨다면 기존 선수를 지우지 않는다.
         if (!rosterDao.advanceVersion(roster.getRosterId(), expectedVersion, now))
             throw new RosterVersionConflictException();
 
-        // 버전 갱신과 선수 목록 교체를 같은 트랜잭션에서 처리한다.
+        // 한 자리에 두 선수를 저장할 수 없으므로 기존 배치를 먼저 지운다.
         rosterPlayerDao.deleteByRosterId(roster.getRosterId());
+
+        // 새 배치를 저장하지 못하면 이전 배치와 버전이 함께 복구된다.
         rosterPlayerDao.insertAll(rosterPlayers);
 
-        return toResponse(roster.getRosterId(), expectedVersion + 1, rosterDate, request.getPlayers(), playerSummaryById);
+        return toResponse(roster.getRosterId(), expectedVersion + 1, rosterDate, rosterPlayers, playersById);
     }
 
     @Override
@@ -132,9 +160,18 @@ public class RosterServiceImpl implements RosterService {
     public RosterResponse find(long memberId, LocalDate date) {
         int dateId = DateIds.from(date);
 
-        return rosterDao.findByMemberIdAndDateId(memberId, dateId)
-                .map(roster -> toResponse(roster, date))
-                .orElse(null);
+        // 해당 날짜에 제출한 명단이 없으면 선수 조회를 건너뛴다.
+        Roster roster = rosterDao.findByMemberIdAndDateId(memberId, dateId).orElse(null);
+        if (roster == null)
+            return null;
+
+        // 요청한 경기일에 저장한 배치를 기준으로 응답한다.
+        List<RosterPlayer> players = rosterPlayerDao.findByRosterId(roster.getRosterId());
+
+        // 비활성화된 선수도 해당 경기일의 프로필로 보여 준다.
+        List<PlayerSummary> summaries = loadSavedPlayerSummaries(dateId, players);
+
+        return toResponse(roster.getRosterId(), roster.getVersion(), date, players, indexByPlayerId(summaries));
     }
 
     @Override
@@ -155,131 +192,159 @@ public class RosterServiceImpl implements RosterService {
         return gameService.findTodayPlayerRecordsByPlayerIds(playerIds);
     }
 
-    private void validateRequest(List<RosterPlayerRequest> players) {
-        long positionOrderCount = players.stream()
-                .map(player -> player.getRosterPosition().name() + ":" + player.getPositionOrder())
-                .distinct()
-                .count();
-        if (positionOrderCount != players.size())
-            throw new RosterValidationException("로스터 포지션 순서는 중복될 수 없습니다.");
+    private Set<Long> validateAndCollectPlayerIds(List<RosterPlayerRequest> players) {
+        // 자리와 선수가 모두 겹치면 자리 중복을 먼저 알린다.
+        Set<Long> playerIds = new HashSet<>();
+        Map<PlayerPosition, Set<Integer>> orders = new EnumMap<>(PlayerPosition.class);
+        for (RosterPlayerRequest player : players) {
+            playerIds.add(player.getPlayerId());
+            Set<Integer> usedOrders = orders.computeIfAbsent(player.getRosterPosition(), key -> new HashSet<>());
+            if (!usedOrders.add(player.getPositionOrder()))
+                throw new RosterValidationException("로스터 포지션 순서는 중복될 수 없습니다.");
+        }
 
-        long playerCount = players.stream()
-                .map(RosterPlayerRequest::getPlayerId)
-                .distinct()
-                .count();
-        if (playerCount != players.size())
+        if (playerIds.size() != players.size())
             throw new RosterValidationException("같은 선수는 중복 등록할 수 없습니다.");
+
+        return playerIds;
     }
 
-    private Set<Long> getRequestedPlayerIds(List<RosterPlayerRequest> players) {
-        return players.stream()
-                .map(RosterPlayerRequest::getPlayerId)
-                .collect(Collectors.toSet());
+    private List<PlayerSummary> loadSavedPlayerSummaries(int dateId, List<RosterPlayer> savedPlayers) {
+        Set<Long> savedIds = savedPlayers.stream().map(RosterPlayer::getPlayerId).collect(Collectors.toSet());
+        List<PlayerSummary> summaries = playerDao.findSavedRosterSummaries(dateId, savedIds);
+
+        // 프로필이 빠지면 경기가 시작된 팀의 선수를 잠금 대상에서 놓칠 수 있다.
+        if (summaries.size() != savedIds.size())
+            throw new RosterValidationException("저장된 로스터의 선수 정보를 확인할 수 없습니다.");
+
+        return summaries;
     }
 
-    private Set<Long> getRosterPlayerIds(List<RosterPlayer> players) {
-        return players.stream()
-                .map(RosterPlayer::getPlayerId)
-                .collect(Collectors.toSet());
+    private List<PlayerSummary> loadRequestedPlayerSummaries(
+            int dateId, Set<Long> requestedIds, List<PlayerSummary> savedSummaries) {
+        Set<Long> addedIds = new HashSet<>(requestedIds);
+        List<PlayerSummary> summaries = new ArrayList<>();
+
+        // 명단에 남는 선수는 조회한 프로필을 쓰고 신규 영입 대상에서 뺀다.
+        for (PlayerSummary saved : savedSummaries) {
+            if (addedIds.remove(saved.getId()))
+                summaries.add(saved);
+        }
+
+        // 기존 선수가 비활성화돼도 유지할 수 있도록 신규 선수만 활성 조건으로 조회한다.
+        if (!addedIds.isEmpty())
+            summaries.addAll(playerDao.findSummariesByPlayerIds(dateId, addedIds));
+
+        return summaries;
     }
 
-    private Map<Long, PlayerSummary> getPlayerSummaries(int dateId, Set<Long> playerIds) {
-        Map<Long, PlayerSummary> playerSummaryById = playerDao.findSummariesByPlayerIds(dateId, playerIds)
-                .stream()
-                .collect(Collectors.toMap(PlayerSummary::getId, Function.identity()));
-
-        if (playerSummaryById.size() != playerIds.size())
+    private Map<Long, PlayerSummary> validateAndIndexLineup(
+            List<RosterPlayerRequest> players, List<PlayerSummary> summaries) {
+        // 프로필이 없는 선수까지 포함해 비용을 계산할 수는 없다.
+        if (summaries.size() != players.size())
             throw new RosterValidationException("선수 정보가 올바르지 않습니다.");
 
-        return playerSummaryById;
+        // 경기일 기준으로 선수 비용의 합이 40을 넘으면 제출할 수 없다.
+        validateTotalCost(summaries);
+
+        // 투수는 5명, 나머지 포지션은 한 명씩 채워야 한다.
+        validatePositionCounts(players);
+
+        // 요청 순서로 선수를 찾고 저장 후 응답을 만들 때 같은 조회 결과를 쓴다.
+        Map<Long, PlayerSummary> playersById = indexByPlayerId(summaries);
+
+        // 선수별 순번과 유형, 수비 위치는 요청에 나온 순서대로 확인한다.
+        validatePlayerAssignments(players, playersById);
+
+        return playersById;
     }
 
-    private void validateLineup(
-            List<RosterPlayerRequest> players,
-            Map<Long, PlayerSummary> playerSummaryById) {
-
-        // 비용 제한은 클라이언트 표시값이 아니라 당일 player profile의 cost 기준으로 검증한다.
-        int totalCost = players.stream()
-                .map(RosterPlayerRequest::getPlayerId)
-                .map(playerSummaryById::get)
-                .mapToInt(PlayerSummary::getCost)
+    private void validateTotalCost(List<PlayerSummary> players) {
+        long totalCost = players.stream()
+                .mapToLong(PlayerSummary::getCost)
                 .sum();
-        if (totalCost > rosterLineupRules.getCostLimit())
+
+        if (totalCost > RosterConstants.COST_LIMIT)
             throw new RosterValidationException("로스터 비용 제한을 초과했습니다.");
-
-        // 먼저 역할별 정원을 집계해 누락/초과를 한 번에 검증한다.
-        Map<PlayerPosition, Long> countByRosterPosition = players.stream()
-                .collect(Collectors.groupingBy(RosterPlayerRequest::getRosterPosition, Collectors.counting()));
-
-        rosterLineupRules.getPositionRules().forEach(rule -> {
-            long count = countByRosterPosition.getOrDefault(rule.rosterPosition(), 0L);
-            if (count != rule.count())
-                throw new RosterValidationException("로스터 포지션 구성이 올바르지 않습니다.");
-        });
-
-        players.forEach(player -> {
-            RosterPositionRule rule = rosterLineupRules.getPositionRule(player.getRosterPosition());
-            PlayerSummary summary = playerSummaryById.get(player.getPlayerId());
-
-            // positionOrder는 같은 포지션 안에서의 순번이다. P는 1~5, 나머지는 1만 허용한다.
-            if (player.getPositionOrder() < 1 || player.getPositionOrder() > rule.count())
-                throw new RosterValidationException("로스터 포지션 순서가 올바르지 않습니다.");
-
-            // 라인업 칸의 선수 유형과 실제 선수 유형이 다르면 클라이언트 필터 우회 요청으로 본다.
-            if (player.isPitcher() != (summary.getType() == PlayerType.PITCHER))
-                throw new RosterValidationException("로스터 포지션에 등록할 수 없는 선수 유형입니다.");
-
-            // DH는 타자 포지션 전체를 허용하고, 나머지 포지션은 동일 포지션 선수만 허용한다.
-            if (!isAllowedPosition(player.getRosterPosition(), summary.getPosition()))
-                throw new RosterValidationException("로스터 포지션에 등록할 수 없는 선수 포지션입니다.");
-        });
     }
 
-    private boolean isAllowedPosition(PlayerPosition rosterPosition, PlayerPosition positionCode) {
-        if (rosterPosition == PlayerPosition.DH)
-            return positionCode != PlayerPosition.P;
+    private void validatePositionCounts(List<RosterPlayerRequest> players) {
+        Map<PlayerPosition, Integer> counts = new EnumMap<>(PlayerPosition.class);
+        for (RosterPlayerRequest player : players)
+            counts.merge(player.getRosterPosition(), 1, Integer::sum);
 
-        return rosterPosition == positionCode;
+        if (!counts.equals(RosterConstants.POSITION_COUNTS))
+            throw new RosterValidationException("로스터 포지션 구성이 올바르지 않습니다.");
     }
 
-    private void validateStartedPlayerChange(
-            LocalDate rosterDate,
-            Map<Long, PlayerSummary> savedPlayerSummaryById,
-            Map<Long, PlayerSummary> requestedPlayerSummaryById) {
-        // 시작 경기 여부는 기존 선수와 요청 선수를 모두 봐야 한다.
-        // 기존 선수만 보면 시작 경기 선수를 새로 추가하는 요청을 놓치고,
-        // 요청 선수만 보면 기존 시작 경기 선수를 제거한 요청을 놓친다.
-        List<PlayerSummary> checkTargets = Stream.concat(
-                savedPlayerSummaryById.values().stream(),
-                requestedPlayerSummaryById.values().stream()
-        ).toList();
+    private void validatePlayerAssignments(List<RosterPlayerRequest> players, Map<Long, PlayerSummary> playersById) {
+        for (RosterPlayerRequest request : players) {
+            PlayerPosition position = request.getRosterPosition();
+            PlayerSummary player = playersById.get(request.getPlayerId());
 
-        Set<String> startedTeamCodes = findStartedTeamCodes(rosterDate, checkTargets);
-        Set<Long> savedStartedPlayerIds = findStartedPlayerIds(savedPlayerSummaryById, startedTeamCodes);
-        Set<Long> requestedStartedPlayerIds = findStartedPlayerIds(requestedPlayerSummaryById, startedTeamCodes);
+            // 순번이 잘못되면 해당 자리의 선수 유형보다 먼저 알린다.
+            validatePositionOrder(position, request.getPositionOrder());
 
-        // 이미 시작한 경기 선수 집합은 저장 전후로 같아야 한다.
-        // 제출은 saved 집합이 비어 있으므로 시작 경기 선수가 요청에 포함되면 실패한다.
-        // 수정은 시작 경기 선수를 제거하거나 다른 선수로 바꾸면 두 집합이 달라져 실패한다.
-        // 더블헤더는 같은 팀 경기 중 하나라도 시작했으면 해당 팀 선수 전체를 시작 경기 선수로 본다.
-        if (!savedStartedPlayerIds.equals(requestedStartedPlayerIds))
+            // 투수 자리를 제외한 모든 자리에는 타자를 배정한다.
+            validatePlayerType(position, player.getType());
+
+            // 지명타자는 다른 수비 위치의 타자도 맡을 수 있다.
+            validatePlayerPosition(position, player.getPosition());
+        }
+    }
+
+    private void validatePositionOrder(PlayerPosition position, int order) {
+        if (order < 1 || order > RosterConstants.POSITION_COUNTS.get(position))
+            throw new RosterValidationException("로스터 포지션 순서가 올바르지 않습니다.");
+    }
+
+    private void validatePlayerType(PlayerPosition position, PlayerType type) {
+        PlayerType requiredType = position == PlayerPosition.P ? PlayerType.PITCHER : PlayerType.BATTER;
+        if (type != requiredType)
+            throw new RosterValidationException("로스터 포지션에 등록할 수 없는 선수 유형입니다.");
+    }
+
+    private void validatePlayerPosition(PlayerPosition slot, PlayerPosition position) {
+        if (slot == PlayerPosition.DH && position != PlayerPosition.P)
+            return;
+
+        if (slot != position)
+            throw new RosterValidationException("로스터 포지션에 등록할 수 없는 선수 포지션입니다.");
+    }
+
+    private Map<Long, PlayerSummary> indexByPlayerId(List<PlayerSummary> players) {
+        return players.stream().collect(Collectors.toMap(PlayerSummary::getId, Function.identity()));
+    }
+
+    private void validateNoStartedPlayers(LocalDate rosterDate, List<PlayerSummary> players) {
+        Set<String> startedTeams = findStartedTeamCodes(rosterDate);
+        if (players.stream().anyMatch(player -> startedTeams.contains(player.getTeamCode())))
             throw new RosterValidationException("이미 시작한 경기의 선수는 변경할 수 없습니다.");
     }
 
-    private Set<String> findStartedTeamCodes(
-            LocalDate rosterDate,
-            List<PlayerSummary> playerSummaries) {
-        // 선수별로 경기를 직접 들고 있지 않으므로, 당일 팀 코드를 통해 이미 시작한 경기 팀을 찾는다.
-        Set<String> teamCodes = playerSummaries.stream()
-                .map(PlayerSummary::getTeamCode)
-                .collect(Collectors.toSet());
+    private void validateStartedPlayerChange(
+            LocalDate rosterDate, List<PlayerSummary> savedPlayers, List<PlayerSummary> requestedPlayers) {
+        // 두 명단을 같은 시점의 일정으로 비교해야 시작 직전에도 판정이 일치한다.
+        Set<String> startedTeams = findStartedTeamCodes(rosterDate);
 
+        // 기존 명단에서 잠긴 선수는 모두 남아야 한다.
+        Set<Long> savedLockedIds = findStartedPlayerIds(savedPlayers, startedTeams);
+
+        // 새 명단에서 잠긴 선수 중 기존 명단에 없던 선수가 있으면 영입을 거절한다.
+        Set<Long> requestedLockedIds = findStartedPlayerIds(requestedPlayers, startedTeams);
+
+        if (!savedLockedIds.equals(requestedLockedIds))
+            throw new RosterValidationException("이미 시작한 경기의 선수는 변경할 수 없습니다.");
+    }
+
+    private Set<String> findStartedTeamCodes(LocalDate rosterDate) {
         List<KboScheduleGame> schedule = fetchScheduleForWrite(rosterDate);
         LocalDateTime now = fantasyTime.getDateTime();
+
+        // 더블헤더 중 한 경기라도 시작한 팀은 모든 선수를 잠근다.
         return schedule.stream()
                 .filter(game -> isStarted(game, now))
                 .flatMap(game -> Stream.of(game.getHomeTeamCode(), game.getAwayTeamCode()))
-                .filter(teamCodes::contains)
                 .collect(Collectors.toSet());
     }
 
@@ -294,16 +359,18 @@ public class RosterServiceImpl implements RosterService {
 
     private boolean isStarted(KboScheduleGame game, LocalDateTime now) {
         KboGameStatus status = game.getStatus();
-        // 예정 시각보다 먼저 시작한 경기도 잠그며, 시작 시각을 넘긴 경기는 취소되어도 잠금을 유지한다.
-        return status == KboGameStatus.PLAYING || status == KboGameStatus.FINISHED
-                || status == KboGameStatus.SUSPENDED
-                || (game.getStartAt() != null && !game.getStartAt().isAfter(now));
+
+        // 조기 시작은 경기 상태로 판단한다. 예정 시각부터는 취소 여부와 관계없이 잠근다.
+        if (status == KboGameStatus.PLAYING || status == KboGameStatus.FINISHED || status == KboGameStatus.SUSPENDED)
+            return true;
+
+        return game.getStartAt() != null && !game.getStartAt().isAfter(now);
     }
 
     private Set<Long> findStartedPlayerIds(
-            Map<Long, PlayerSummary> playerSummaryById,
+            List<PlayerSummary> players,
             Set<String> startedTeamCodes) {
-        return playerSummaryById.values().stream()
+        return players.stream()
                 .filter(player -> startedTeamCodes.contains(player.getTeamCode()))
                 .map(PlayerSummary::getId)
                 .collect(Collectors.toSet());
@@ -326,38 +393,15 @@ public class RosterServiceImpl implements RosterService {
                 .toList();
     }
 
-    private RosterResponse toResponse(Roster roster, LocalDate date) {
-        List<RosterPlayer> rosterPlayers = sortRosterPlayers(rosterPlayerDao.findByRosterId(roster.getRosterId()));
-        Set<Long> playerIds = rosterPlayers.stream()
-                .map(RosterPlayer::getPlayerId)
-                .collect(Collectors.toSet());
-        Map<Long, PlayerSummary> playerSummaryById = playerDao.findSummariesByPlayerIds(roster.getDateId(), playerIds)
-                .stream()
-                .collect(Collectors.toMap(PlayerSummary::getId, Function.identity()));
-
-        List<RosterPlayerResponse> playerResponses = rosterPlayers.stream()
-                .map(player -> toPlayerResponse(player.getRosterPosition(), player.getPositionOrder(), playerSummaryById.get(player.getPlayerId())))
-                .toList();
-
-        return RosterResponse.builder()
-                .rosterId(roster.getRosterId())
-                .version(roster.getVersion())
-                .date(date)
-                .players(playerResponses)
-                .build();
-    }
-
     private RosterResponse toResponse(
             long rosterId,
             long version,
             LocalDate date,
-            List<RosterPlayerRequest> players,
+            List<RosterPlayer> players,
             Map<Long, PlayerSummary> playerSummaryById) {
         List<RosterPlayerResponse> playerResponses = players.stream()
-                .sorted(Comparator
-                        .<RosterPlayerRequest>comparingInt(player -> rosterLineupRules.getDisplayOrder(player.getRosterPosition()))
-                        .thenComparing(RosterPlayerRequest::getPositionOrder))
-                .map(player -> toPlayerResponse(player.getRosterPosition(), player.getPositionOrder(), playerSummaryById.get(player.getPlayerId())))
+                .sorted(RosterConstants.PLAYER_ORDER)
+                .map(player -> toPlayerResponse(player, playerSummaryById.get(player.getPlayerId())))
                 .toList();
 
         return RosterResponse.builder()
@@ -368,14 +412,10 @@ public class RosterServiceImpl implements RosterService {
                 .build();
     }
 
-    private RosterPlayerResponse toPlayerResponse(
-            PlayerPosition rosterPosition,
-            int positionOrder,
-            PlayerSummary summary) {
-
+    private RosterPlayerResponse toPlayerResponse(RosterPlayer player, PlayerSummary summary) {
         return RosterPlayerResponse.builder()
-                .rosterPosition(rosterPosition)
-                .positionOrder(positionOrder)
+                .rosterPosition(player.getRosterPosition())
+                .positionOrder(player.getPositionOrder())
                 .playerId(summary.getId())
                 .playerName(summary.getName())
                 .playerType(summary.getType())
@@ -385,15 +425,6 @@ public class RosterServiceImpl implements RosterService {
                 .avgPoint(summary.getAvgPoint())
                 .imgPath(summary.getImgPath())
                 .build();
-    }
-
-    private List<RosterPlayer> sortRosterPlayers(List<RosterPlayer> players) {
-        // DB에는 P1, P2 같은 물리 슬롯을 저장하지 않으므로 응답 정렬은 서버 규칙으로 고정한다.
-        return players.stream()
-                .sorted(Comparator
-                        .<RosterPlayer>comparingInt(player -> rosterLineupRules.getDisplayOrder(player.getRosterPosition()))
-                        .thenComparing(RosterPlayer::getPositionOrder))
-                .toList();
     }
 
 }
