@@ -23,6 +23,7 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -46,6 +47,7 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.client.RestClientException;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -674,13 +676,24 @@ class RosterControllerTest {
                 .andExpect(jsonPath("$.data").doesNotExist());
     }
 
+    private static List<RuntimeException> scheduleFailures() {
+        return List.of(
+                new IllegalStateException("일정 누락"),
+                new DateTimeParseException("시작 시각 오류", "invalid", 0),
+                new RestClientException("일정 조회 실패"));
+    }
+
     /** 일정을 확인할 수 없으면 잠긴 선수를 교체할 위험이 있어 기존 명단과 버전을 유지한다. */
-    @Test
-    void rosters_me는_수정할_때_일정_조회에_실패하면_503을_반환하고_기존_명단을_유지한다() throws Exception {
+    @ParameterizedTest
+    @MethodSource("scheduleFailures")
+    void rosters_me는_수정할_때_일정_조회에_실패하면_503을_반환하고_기존_명단을_유지한다(
+            RuntimeException failure) throws Exception {
+        // given 최초 등록에 성공한 뒤 수정할 때만 일정 조회가 실패한다.
         insertRosterPlayers(defaultPlayerIds());
         var cookie = registerReplacementLineup();
-        given(scheduleFetchService.fetchFresh(ROSTER_DATE)).willThrow(new IllegalStateException("일정 누락"));
+        given(scheduleFetchService.fetchFresh(ROSTER_DATE)).willThrow(failure);
 
+        // when & then 명단 전체를 교체해도 일정 장애의 세부 내용은 응답에 넣지 않는다.
         mockMvc.perform(put("/api/rosters/me").cookie(cookie).with(trustedOrigin())
                         .contentType(MediaType.APPLICATION_JSON).content(versionedRequest(defaultPlayerIds(), 0)))
                 .andExpect(status().isServiceUnavailable())
@@ -793,34 +806,49 @@ class RosterControllerTest {
                 .andExpect(jsonPath("$.data.players[1].playerId").value(202));
     }
 
-    /** 경기가 시작되면 해당 팀의 선수를 다른 선수로 교체할 수 없다. */
+    /** 경기 시작 후에도 잠금 대상인 선수를 그대로 두면 투수 순번은 바꿀 수 있다. */
+    @Test
+    void rosters_me는_잠긴_원정팀_투수의_순번_변경을_허용한다() throws Exception {
+        // given 원정팀 LG의 첫 투수만 잠겼다.
+        var cookie = registerReplacementLineup();
+        givenStartedSchedule("HH", "LG");
+        var reordered = replacementPlayerIds();
+        Collections.swap(reordered, FIRST_PITCHER, 1);
+
+        // when 잠긴 투수를 두 번째 자리에 배치한다.
+        mockMvc.perform(put("/api/rosters/me").cookie(cookie).with(trustedOrigin())
+                        .contentType(MediaType.APPLICATION_JSON).content(versionedRequest(reordered, 0)))
+                .andExpect(status().isOk());
+
+        // then 새 순번과 버전을 함께 저장한다.
+        mockMvc.perform(get("/api/rosters/me").cookie(cookie).param("date", ROSTER_DATE.toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.version").value(1))
+                .andExpect(jsonPath("$.data.players[*].playerId", contains(
+                        202, 201, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214)));
+    }
+
+    /** 경기가 시작되면 같은 팀의 다른 투수로 바꿔도 잠긴 선수 수가 같다는 이유로 허용하면 안 된다. */
     @Test
     void rosters_me는_이미_시작한_경기의_선수를_교체하면_거절한다() throws Exception {
-        // given
-        List<Long> playerIds = defaultPlayerIds();
-        List<Long> movedPlayerIds = defaultPlayerIds();
-        movedPlayerIds.set(FIRST_PITCHER, replacementPlayerIds().get(FIRST_PITCHER));
+        // given 기존 투수와 새 투수는 모두 경기를 시작한 원정팀 LG 소속이다.
+        insertRosterPlayers(defaultPlayerIds());
+        var cookie = registerReplacementLineup();
+        var movedPlayerIds = replacementPlayerIds();
+        movedPlayerIds.set(FIRST_PITCHER, defaultPlayerIds().get(FIRST_PITCHER));
+        givenStartedSchedule("HH", "LG");
 
-        insertRosterPlayers(playerIds);
-        insertRosterPlayers(replacementPlayerIds());
-
-        String accessToken = jwtAccessTokenFactory.create(1L, "USER");
-        mockMvc.perform(post("/api/rosters/me")
-                .cookie(accessTokenCookie(accessToken)).with(trustedOrigin())
-                .contentType(MediaType.APPLICATION_JSON)
-                .content(objectMapper.writeValueAsString(rosterRequest(playerIds))));
-
-        givenStartedSchedule("LG", "HH");
-
-        // when then
-        mockMvc.perform(put("/api/rosters/me")
-                        .cookie(accessTokenCookie(accessToken)).with(trustedOrigin())
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content(objectMapper.writeValueAsString(rosterRequest(movedPlayerIds))))
+        // when 첫 투수 한 명만 교체한다.
+        mockMvc.perform(put("/api/rosters/me").cookie(cookie).with(trustedOrigin())
+                        .contentType(MediaType.APPLICATION_JSON).content(versionedRequest(movedPlayerIds, 0)))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.code").value(400))
                 .andExpect(jsonPath("$.status").value("BAD_REQUEST"))
+                .andExpect(jsonPath("$.message").value("이미 시작한 경기의 선수는 변경할 수 없습니다."))
                 .andExpect(jsonPath("$.data").doesNotExist());
+
+        // then 거절된 수정은 버전과 선수 14명 모두에 영향을 주지 않는다.
+        assertReplacementLineupUnchanged(cookie);
     }
 
     private Map<String, Object> rosterRequest(List<Long> playerIds) {

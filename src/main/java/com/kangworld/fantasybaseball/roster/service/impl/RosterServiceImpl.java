@@ -317,61 +317,66 @@ public class RosterServiceImpl implements RosterService {
     }
 
     private void validateNoStartedPlayers(LocalDate rosterDate, List<PlayerSummary> players) {
-        Set<String> startedTeams = findStartedTeamCodes(rosterDate);
-        if (players.stream().anyMatch(player -> startedTeams.contains(player.getTeamCode())))
+        // 첫 제출에서는 잠긴 팀의 선수가 한 명이라도 있으면 명단을 거절한다.
+        Set<String> lockedTeams = findLockedTeamCodes(rosterDate);
+        if (players.stream().anyMatch(player -> lockedTeams.contains(player.getTeamCode())))
             throw new RosterValidationException("이미 시작한 경기의 선수는 변경할 수 없습니다.");
     }
 
     private void validateStartedPlayerChange(
             LocalDate rosterDate, List<PlayerSummary> savedPlayers, List<PlayerSummary> requestedPlayers) {
         // 두 명단을 같은 시점의 일정으로 비교해야 시작 직전에도 판정이 일치한다.
-        Set<String> startedTeams = findStartedTeamCodes(rosterDate);
+        Set<String> lockedTeams = findLockedTeamCodes(rosterDate);
 
         // 기존 명단에서 잠긴 선수는 모두 남아야 한다.
-        Set<Long> savedLockedIds = findStartedPlayerIds(savedPlayers, startedTeams);
+        Set<Long> savedLockedIds = findLockedPlayerIds(savedPlayers, lockedTeams);
 
         // 새 명단에서 잠긴 선수 중 기존 명단에 없던 선수가 있으면 영입을 거절한다.
-        Set<Long> requestedLockedIds = findStartedPlayerIds(requestedPlayers, startedTeams);
+        Set<Long> requestedLockedIds = findLockedPlayerIds(requestedPlayers, lockedTeams);
 
+        // 잠금 대상은 선수이므로 포지션과 순번은 비교하지 않는다.
         if (!savedLockedIds.equals(requestedLockedIds))
             throw new RosterValidationException("이미 시작한 경기의 선수는 변경할 수 없습니다.");
     }
 
-    private Set<String> findStartedTeamCodes(LocalDate rosterDate) {
+    private Set<String> findLockedTeamCodes(LocalDate rosterDate) {
+        // 화면 캐시는 갱신 중에도 이전 일정을 반환하므로 제출과 수정에는 최신 일정을 쓴다.
         List<KboScheduleGame> schedule = fetchScheduleForWrite(rosterDate);
-        LocalDateTime now = fantasyTime.getDateTime();
+
+        // 응답을 기다리는 동안 시작한 경기도 잠그도록 조회가 끝난 뒤 시각을 읽는다.
+        LocalDateTime checkedAt = fantasyTime.getDateTime();
 
         // 더블헤더 중 한 경기라도 시작한 팀은 모든 선수를 잠근다.
         return schedule.stream()
-                .filter(game -> isStarted(game, now))
+                .filter(game -> locksRosterPlayers(game, checkedAt))
                 .flatMap(game -> Stream.of(game.getHomeTeamCode(), game.getAwayTeamCode()))
                 .collect(Collectors.toSet());
     }
 
     private List<KboScheduleGame> fetchScheduleForWrite(LocalDate rosterDate) {
         try {
-            // 화면 캐시는 갱신 중에도 기존 값을 반환하므로 선수 잠금 판단에는 사용하지 않는다.
             return scheduleFetchService.fetchFresh(rosterDate);
         } catch (RestClientException | IllegalStateException | DateTimeException exception) {
             throw new RosterScheduleUnavailableException(exception);
         }
     }
 
-    private boolean isStarted(KboScheduleGame game, LocalDateTime now) {
+    private boolean locksRosterPlayers(KboScheduleGame game, LocalDateTime checkedAt) {
         KboGameStatus status = game.getStatus();
 
-        // 조기 시작은 경기 상태로 판단한다. 예정 시각부터는 취소 여부와 관계없이 잠근다.
+        // 경기 상태로 시작을 확인하면 예정 시각이 없거나 아직 이르더라도 잠근다.
         if (status == KboGameStatus.PLAYING || status == KboGameStatus.FINISHED || status == KboGameStatus.SUSPENDED)
             return true;
 
-        return game.getStartAt() != null && !game.getStartAt().isAfter(now);
+        // 취소된 경기도 시작 예정 시각부터는 잠금을 유지한다.
+        LocalDateTime startAt = game.getStartAt();
+
+        return startAt != null && !startAt.isAfter(checkedAt);
     }
 
-    private Set<Long> findStartedPlayerIds(
-            List<PlayerSummary> players,
-            Set<String> startedTeamCodes) {
+    private Set<Long> findLockedPlayerIds(List<PlayerSummary> players, Set<String> lockedTeams) {
         return players.stream()
-                .filter(player -> startedTeamCodes.contains(player.getTeamCode()))
+                .filter(player -> lockedTeams.contains(player.getTeamCode()))
                 .map(PlayerSummary::getId)
                 .collect(Collectors.toSet());
     }

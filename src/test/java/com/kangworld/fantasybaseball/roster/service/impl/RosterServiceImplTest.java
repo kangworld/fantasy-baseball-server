@@ -431,7 +431,7 @@ class RosterServiceImplTest {
 
     /** 예정 시각이 지났거나 경기 상태가 시작을 나타내면 해당 팀의 선수를 영입할 수 없다. */
     @ParameterizedTest
-    @CsvSource({"READY, 0", "CANCELED, -1", "SUSPENDED, 1", "FINISHED, ", "PLAYING, "})
+    @CsvSource({"READY, 0", "CANCELED, -1", "CANCELED, 0", "SUSPENDED, 1", "SUSPENDED, ", "FINISHED, ", "PLAYING, "})
     void submit은_시작_시각이나_경기_상태로_잠긴_선수를_거절한다(KboGameStatus status, Integer minutes) {
         // given 예정 시각을 제공하지 않은 경기는 경기 상태만으로 판단한다.
         insertStandardLineup();
@@ -477,11 +477,12 @@ class RosterServiceImplTest {
         assertThat(rosterService.find(MEMBER_ID, DATE)).isNull();
     }
 
-    /** 경기 시작 전에는 예정 시각이 곧 다가와도 선수를 편성할 수 있다. */
-    @Test
-    void submit은_경기_시작_직전까지_허용한다() {
+    /** 준비 중이거나 취소된 경기는 시작 예정 시각 1초 전까지 선수를 편성할 수 있다. */
+    @ParameterizedTest
+    @CsvSource({"READY", "CANCELED"})
+    void submit은_경기_시작_직전까지_허용한다(KboGameStatus status) {
         insertStandardLineup();
-        givenSchedule(KboGameStatus.READY, NOW.plusSeconds(1));
+        givenSchedule(status, NOW.plusSeconds(1));
 
         var saved = rosterService.submit(MEMBER_ID, new RosterSubmitRequest(lineup()));
 

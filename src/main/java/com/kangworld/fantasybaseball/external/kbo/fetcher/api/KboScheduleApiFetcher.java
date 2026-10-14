@@ -49,11 +49,19 @@ public class KboScheduleApiFetcher implements KboScheduleFetcher {
             throw new IllegalStateException("KBO 경기 일정 응답이 누락되었습니다. date=" + fromDate);
         }
 
-        // 일정 API는 KBO 외의 부가 경기 목록도 섞여서 내려와서 categoryId로 한 번 더 필터링.
+        // 다른 대회의 경기도 함께 내려오므로 KBO 경기에만 필수 항목 검사를 적용한다.
         return response.result.games.stream()
-                .filter(game -> KBO_CATEGORY.equalsIgnoreCase(game.categoryId))
+                .filter(this::isKboGame)
                 .map(this::toScheduleGame)
                 .toList();
+    }
+
+    private boolean isKboGame(ScheduleGameResponse game) {
+        // 비어 있는 항목을 건너뛰면 잠가야 할 팀이 일정에서 빠질 수 있다.
+        if (game == null)
+            throw new IllegalStateException("KBO 경기 일정에 비어 있는 항목이 있습니다.");
+
+        return KBO_CATEGORY.equalsIgnoreCase(game.categoryId);
     }
 
     private KboScheduleGame toScheduleGame(ScheduleGameResponse game) {
@@ -61,6 +69,7 @@ public class KboScheduleApiFetcher implements KboScheduleFetcher {
                 || !StringUtils.hasText(game.homeTeamCode) || !StringUtils.hasText(game.awayTeamCode)) {
             throw new IllegalStateException("KBO 경기 일정의 필수 항목이 누락되었습니다.");
         }
+
         return KboScheduleGame.builder()
                 .gameId(game.gameId)
                 .startAt(LocalDateTime.parse(game.gameDateTime))
