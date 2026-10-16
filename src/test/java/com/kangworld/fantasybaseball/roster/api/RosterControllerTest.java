@@ -40,6 +40,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.data.redis.RedisConnectionFailureException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.test.context.ActiveProfiles;
@@ -113,6 +114,8 @@ class RosterControllerTest {
 
     @BeforeEach
     void setUp() {
+        // 이전 테스트의 트랜잭션이 Mockito 초기화 뒤에 끝나면 잠금 해제 기록이 남는다.
+        clearInvocations(redisLockManager);
         given(clock.instant()).willReturn(Instant.parse("2026-05-04T03:00:00Z"));
         given(clock.getZone()).willReturn(SEOUL_ZONE_ID);
         given(redisLockManager.acquire(eq("roster"), eq(3L), any()))
@@ -135,6 +138,42 @@ class RosterControllerTest {
                 .andExpect(jsonPath("$.status").value("UNAUTHORIZED"))
                 .andExpect(jsonPath("$.message").value("로그인이 필요합니다."))
                 .andExpect(jsonPath("$.data").doesNotExist());
+    }
+
+    /** 다른 요청이 잠금을 잡고 있으면 등록과 수정 모두 잠시 뒤 다시 요청하도록 안내한다. */
+    @ParameterizedTest
+    @ValueSource(strings = {"POST", "PUT"})
+    void rosters_me는_같은_회원의_저장이_진행_중이면_409를_반환한다(String method) throws Exception {
+        // given 명단 유무를 확인하기 전에 회원 잠금을 얻지 못한다.
+        given(redisLockManager.acquire("roster", 3L, 1L)).willReturn(null);
+        Cookie cookie = accessTokenCookie(jwtAccessTokenFactory.create(1L, "USER"));
+        var request = method.equals("POST") ? post("/api/rosters/me") : put("/api/rosters/me");
+
+        // when & then 버전 충돌과 구분해 재시도를 안내하고 외부 일정 조회는 생략한다.
+        mockMvc.perform(request.cookie(cookie).with(trustedOrigin())
+                        .contentType(MediaType.APPLICATION_JSON).content(versionedRequest(defaultPlayerIds(), 0)))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value(409))
+                .andExpect(jsonPath("$.message").value("다른 요청에서 로스터를 저장하고 있습니다. 잠시 뒤 다시 시도해 주세요."))
+                .andExpect(jsonPath("$.data").doesNotExist());
+        verifyNoInteractions(scheduleFetchService);
+    }
+
+    /** Redis에 연결하지 못한 경우에는 다른 요청이 명단을 쓰고 있다고 단정할 수 없다. */
+    @Test
+    void rosters_me는_Redis_연결_실패를_서버_오류로_알린다() throws Exception {
+        // given 잠금을 얻는 단계에서 연결이 끊긴다.
+        given(redisLockManager.acquire("roster", 3L, 1L)).willThrow(new RedisConnectionFailureException("연결 실패"));
+        Cookie cookie = accessTokenCookie(jwtAccessTokenFactory.create(1L, "USER"));
+
+        // when & then 내부 접속 오류를 노출하지 않고 저장을 중단한다.
+        mockMvc.perform(post("/api/rosters/me").cookie(cookie).with(trustedOrigin())
+                        .contentType(MediaType.APPLICATION_JSON).content(versionedRequest(defaultPlayerIds(), 0)))
+                .andExpect(status().isInternalServerError())
+                .andExpect(jsonPath("$.code").value(500))
+                .andExpect(jsonPath("$.message").value("서버 오류가 발생했습니다."))
+                .andExpect(jsonPath("$.data").doesNotExist());
+        verifyNoInteractions(scheduleFetchService);
     }
 
     /** 허용하지 않은 출처에서 보낸 요청은 쿠키가 있어도 거절한다. */

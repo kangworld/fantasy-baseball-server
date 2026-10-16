@@ -19,6 +19,7 @@ import com.kangworld.fantasybaseball.roster.exception.RosterNotFoundException;
 import com.kangworld.fantasybaseball.roster.exception.RosterScheduleUnavailableException;
 import com.kangworld.fantasybaseball.roster.exception.RosterValidationException;
 import com.kangworld.fantasybaseball.roster.exception.RosterVersionConflictException;
+import com.kangworld.fantasybaseball.roster.exception.RosterWriteConflictException;
 import com.kangworld.fantasybaseball.roster.model.Roster;
 import com.kangworld.fantasybaseball.roster.model.RosterPlayer;
 import com.kangworld.fantasybaseball.roster.service.RosterService;
@@ -26,10 +27,14 @@ import com.kangworld.fantasybaseball.roster.service.dto.RosterPlayerRequest;
 import com.kangworld.fantasybaseball.roster.service.dto.RosterPlayerResponse;
 import com.kangworld.fantasybaseball.roster.service.dto.RosterResponse;
 import com.kangworld.fantasybaseball.roster.service.dto.RosterSubmitRequest;
-import com.kangworld.rediscore.lock.annotation.RedisLock;
+import com.kangworld.rediscore.lock.RedisLock;
+import com.kangworld.rediscore.lock.RedisLockManager;
 import lombok.RequiredArgsConstructor;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.client.RestClientException;
 
 import java.time.DateTimeException;
@@ -49,17 +54,22 @@ import java.util.stream.Stream;
 @RequiredArgsConstructor
 public class RosterServiceImpl implements RosterService {
 
+    private static final long LOCK_LEASE_SECONDS = 3L;
+
     private final RosterDao rosterDao;
     private final RosterPlayerDao rosterPlayerDao;
     private final PlayerDao playerDao;
     private final KboScheduleFetchService scheduleFetchService;
     private final FantasyTime fantasyTime;
     private final GameService gameService;
+    private final RedisLockManager lockManager;
 
     @Override
     @Transactional
-    @RedisLock(name = "roster", key = "#memberId")
     public RosterResponse submit(long memberId, RosterSubmitRequest request) {
+        // 같은 회원이 명단을 동시에 제출하지 못하도록 등록 여부를 조회하기 전에 잠근다.
+        lockRosterUntilCompletion(memberId);
+
         LocalDate rosterDate = fantasyTime.now();
         int dateId = DateIds.from(rosterDate);
         LocalDateTime now = fantasyTime.getDateTime();
@@ -91,7 +101,13 @@ public class RosterServiceImpl implements RosterService {
                 .build();
 
         // 명단을 먼저 저장해야 각 배치에 같은 로스터 ID를 부여할 수 있다.
-        long rosterId = rosterDao.insert(roster);
+        long rosterId;
+        try {
+            rosterId = rosterDao.insert(roster);
+        } catch (DuplicateKeyException exception) {
+            // 잠금 만료 후 다른 요청이 같은 회원의 당일 명단을 먼저 저장한 경우다.
+            throw new RosterAlreadyExistsException();
+        }
 
         // 요청 순서와 관계없이 각 선수의 포지션과 순번에 맞춰 배치한다.
         List<RosterPlayer> rosterPlayers = toRosterPlayers(rosterId, players, now);
@@ -104,8 +120,10 @@ public class RosterServiceImpl implements RosterService {
 
     @Override
     @Transactional
-    @RedisLock(name = "roster", key = "#memberId")
     public RosterResponse update(long memberId, RosterSubmitRequest request) {
+        // 같은 회원의 다른 요청이 잠금을 보유 중이면 버전을 읽기 전에 거절한다.
+        lockRosterUntilCompletion(memberId);
+
         LocalDate rosterDate = fantasyTime.now();
         int dateId = DateIds.from(rosterDate);
         LocalDateTime now = fantasyTime.getDateTime();
@@ -142,7 +160,7 @@ public class RosterServiceImpl implements RosterService {
         // 명단 전체를 교체하므로 기존 선수도 요청에 적힌 자리에 배치한다.
         List<RosterPlayer> rosterPlayers = toRosterPlayers(roster.getRosterId(), players, now);
 
-        // 검증 중 다른 요청이 명단을 바꿨다면 기존 선수를 지우지 않는다.
+        // 일정 조회 중 Redis 잠금이 만료돼도 같은 버전으로는 한 번만 교체한다.
         if (!rosterDao.advanceVersion(roster.getRosterId(), expectedVersion, now))
             throw new RosterVersionConflictException();
 
@@ -190,6 +208,21 @@ public class RosterServiceImpl implements RosterService {
                 .collect(Collectors.toSet());
 
         return gameService.findTodayPlayerRecordsByPlayerIds(playerIds);
+    }
+
+    private void lockRosterUntilCompletion(long memberId) {
+        // 등록과 수정은 같은 회원 키를 쓴다. Redis 접속 오류는 잠금 경합과 구분한다.
+        RedisLock lock = lockManager.acquire("roster", LOCK_LEASE_SECONDS, memberId);
+        if (lock == null)
+            throw new RosterWriteConflictException();
+
+        // 메서드가 반환된 뒤에도 커밋이나 롤백이 끝날 때까지는 잠금을 풀지 않는다.
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCompletion(int status) {
+                lockManager.release(lock);
+            }
+        });
     }
 
     private Set<Long> validateAndCollectPlayerIds(List<RosterPlayerRequest> players) {

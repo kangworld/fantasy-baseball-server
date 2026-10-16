@@ -3,25 +3,44 @@ package com.kangworld.fantasybaseball.roster.service;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.BDDMockito.given;
-import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 import java.time.Clock;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Import;
+import org.springframework.core.Ordered;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import com.kangworld.fantasybaseball.common.date.DateIds;
 import com.kangworld.fantasybaseball.external.kbo.service.KboScheduleFetchService;
@@ -32,17 +51,25 @@ import com.kangworld.fantasybaseball.player.model.PlayerProfile;
 import com.kangworld.fantasybaseball.player.model.PlayerStatus;
 import com.kangworld.fantasybaseball.player.model.PlayerType;
 import com.kangworld.fantasybaseball.point.dao.PlayerProfilePointDao;
+import com.kangworld.fantasybaseball.roster.dao.RosterDao;
 import com.kangworld.fantasybaseball.roster.dao.RosterPlayerDao;
+import com.kangworld.fantasybaseball.roster.exception.RosterAlreadyExistsException;
 import com.kangworld.fantasybaseball.roster.exception.RosterValidationException;
 import com.kangworld.fantasybaseball.roster.exception.RosterVersionConflictException;
+import com.kangworld.fantasybaseball.roster.exception.RosterWriteConflictException;
+import com.kangworld.fantasybaseball.roster.model.RosterPlayer;
 import com.kangworld.fantasybaseball.roster.service.dto.RosterPlayerRequest;
 import com.kangworld.fantasybaseball.roster.service.dto.RosterPlayerResponse;
+import com.kangworld.fantasybaseball.roster.service.dto.RosterResponse;
 import com.kangworld.fantasybaseball.roster.service.dto.RosterSubmitRequest;
 import com.kangworld.fantasybaseball.support.MySqlContainerIntegrationTest;
+import com.kangworld.fantasybaseball.support.RedisContainerTestConfig;
+import com.kangworld.rediscore.config.RedisPoolProperties;
 import com.kangworld.rediscore.lock.RedisLock;
 import com.kangworld.rediscore.lock.RedisLockManager;
 
 @MySqlContainerIntegrationTest
+@Import(RedisContainerTestConfig.class)
 class RosterVersionIntegrationTest {
 
     private static final LocalDate DATE = LocalDate.of(2026, 6, 8);
@@ -52,10 +79,14 @@ class RosterVersionIntegrationTest {
     @Autowired private RosterService rosterService;
     @Autowired private PlayerDao playerDao;
     @Autowired private PlayerProfilePointDao profileDao;
+    @Autowired private StringRedisTemplate redis;
+    @Autowired private RedisPoolProperties redisProperties;
+    @Autowired private PlatformTransactionManager transactions;
 
     @MockitoBean private Clock clock;
     @MockitoBean private KboScheduleFetchService schedules;
-    @MockitoBean private RedisLockManager lockManager;
+    @MockitoSpyBean private RedisLockManager lockManager;
+    @MockitoSpyBean private RosterDao rosters;
     @MockitoSpyBean private RosterPlayerDao rosterPlayers;
 
     @BeforeEach
@@ -63,7 +94,113 @@ class RosterVersionIntegrationTest {
         given(clock.instant()).willReturn(Instant.parse("2026-06-08T03:00:00Z"));
         given(clock.getZone()).willReturn(ZoneId.of("Asia/Seoul"));
         given(schedules.fetchFresh(DATE)).willReturn(List.of());
-        given(lockManager.acquire(eq("roster"), eq(3L), any())).willReturn(new RedisLock("test-roster", "token"));
+    }
+
+    /** 회원 잠금을 다른 요청이 보유하는 동안 등록과 수정은 모두 거절하되 선점한 잠금은 건드리지 않는다. */
+    @Test
+    void 다른_요청이_선점한_Redis_잠금은_그대로_남는다() {
+        // given 다른 요청이 같은 회원의 로스터 키를 먼저 잠갔다.
+        long memberId = 106;
+        var request = new RosterSubmitRequest(lineup(8100));
+        RedisLock held = lockManager.acquire("roster", 3L, memberId);
+        assertThat(held).isNotNull();
+        try {
+            // when 최초 등록과 수정 모두 같은 키를 사용한다.
+            assertThatThrownBy(() -> rosterService.submit(memberId, request))
+                    .isInstanceOf(RosterWriteConflictException.class);
+            assertThatThrownBy(() -> rosterService.update(memberId, request))
+                    .isInstanceOf(RosterWriteConflictException.class);
+
+            // then 선점한 요청만 잠금을 해제할 수 있고 저장된 명단은 없다.
+            verifyNoInteractions(schedules);
+            assertThat(held.getKey()).isEqualTo(rosterLockKey(memberId));
+            assertThat(redis.hasKey(held.getKey())).isTrue();
+            assertThat(rosterService.find(memberId, DATE)).isNull();
+        } finally {
+            assertThat(lockManager.release(held)).isTrue();
+        }
+    }
+
+    /** 같은 회원이 같은 날 동시에 제출해도 한 명단만 저장하고 나머지 요청에는 재등록을 알린다. */
+    @Test
+    void submit은_동시_등록에서_한_명단만_저장한다() throws Exception {
+        // given 두 요청이 모두 미등록 상태를 읽은 뒤 실제 삽입 직전까지 기다린다.
+        long memberId = 107;
+        var original = lineup(8200);
+        bypassRedisLock(memberId);
+        CyclicBarrier ready = new CyclicBarrier(2);
+        doAnswer(invocation -> {
+            ready.await(10, TimeUnit.SECONDS);
+            return invocation.callRealMethod();
+        }).when(rosters).insert(any());
+
+        // when 두 스레드가 같은 명단을 각자의 트랜잭션에서 등록한다.
+        runConcurrentWrites(() -> rosterService.submit(memberId, new RosterSubmitRequest(original)),
+                () -> rosterService.submit(memberId, new RosterSubmitRequest(original)), RosterAlreadyExistsException.class);
+
+        // then 등록 한 건의 초기 버전과 배치만 남는다.
+        var saved = rosterService.find(memberId, DATE);
+        assertThat(saved.getVersion()).isZero();
+        assertThat(saved.getPlayers()).extracting(RosterPlayerResponse::getPlayerId)
+                .containsExactlyElementsOf(original.stream().map(RosterPlayerRequest::getPlayerId).toList());
+    }
+
+    /** Redis 잠금이 만료돼 두 요청이 같은 버전을 읽더라도 한 번만 버전을 올리고 승자의 선수만 남긴다. */
+    @Test
+    void update는_동시에_같은_버전을_갱신할_때_한_요청만_반영한다() throws Exception {
+        // given 두 기기 모두 버전 검사를 통과하고 MySQL 조건부 갱신 직전까지 도달한다.
+        long memberId = 108;
+        var submitted = rosterService.submit(memberId, new RosterSubmitRequest(lineup(8300)));
+        var first = lineup(8400);
+        var second = lineup(8500);
+        long version = submitted.getVersion();
+        bypassRedisLock(memberId);
+        CyclicBarrier ready = new CyclicBarrier(2);
+        doAnswer(invocation -> {
+            ready.await(10, TimeUnit.SECONDS);
+            return invocation.callRealMethod();
+        }).when(rosters).advanceVersion(eq(submitted.getRosterId()), eq(version), any());
+
+        // when 서로 다른 선수 14명으로 교체한다.
+        int winner = runConcurrentWrites(() -> rosterService.update(memberId, new RosterSubmitRequest(first, version)),
+                () -> rosterService.update(memberId, new RosterSubmitRequest(second, version)), RosterVersionConflictException.class);
+
+        // then 응답이 성공한 요청의 선수만 저장돼야 한다.
+        var expected = winner == 0 ? first : second;
+        var saved = rosterService.find(memberId, DATE);
+        assertThat(saved.getVersion()).isEqualTo(version + 1);
+        assertThat(saved.getPlayers()).extracting(RosterPlayerResponse::getPlayerId)
+                .containsExactlyElementsOf(expected.stream().map(RosterPlayerRequest::getPlayerId).toList());
+    }
+
+    private int runConcurrentWrites(Callable<RosterResponse> first, Callable<RosterResponse> second,
+            Class<? extends RuntimeException> expectedConflict) throws Exception {
+        var executor = Executors.newFixedThreadPool(2);
+        try {
+            var writes = List.of(executor.submit(first), executor.submit(second));
+            List<Integer> winners = new ArrayList<>();
+            for (int index = 0; index < writes.size(); index++) {
+                try {
+                    assertThat(writes.get(index).get(20, TimeUnit.SECONDS)).isNotNull();
+                    winners.add(index);
+                } catch (ExecutionException failure) {
+                    assertThat(failure.getCause()).isInstanceOf(expectedConflict);
+                }
+            }
+            assertThat(winners).hasSize(1);
+
+            return winners.get(0);
+        } finally {
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    private void bypassRedisLock(long memberId) {
+        // DB 경합을 재현하거나 한 테스트 트랜잭션에서 여러 요청을 보낼 때만 잠금을 대체한다.
+        RedisLock lock = new RedisLock("test-roster-" + memberId, "test");
+        doReturn(lock).when(lockManager).acquire("roster", 3L, memberId);
+        doReturn(true).when(lockManager).release(lock);
     }
 
     /** 같은 버전을 가진 두 기기가 수정해도 먼저 저장한 라인업만 남아야 한다. */
@@ -96,6 +233,7 @@ class RosterVersionIntegrationTest {
     void update는_버전을_생략하면_저장된_버전을_한_번만_올리고_명단을_교체한다() {
         // 최초 버전 0을 고정해서 쓰면 통과하지 못하도록 한 차례 수정한다.
         long memberId = 105;
+        bypassRedisLock(memberId);
         var original = lineup(7100);
         var replacements = lineup(7200);
         var submitted = rosterService.submit(memberId, new RosterSubmitRequest(original));
@@ -110,7 +248,43 @@ class RosterVersionIntegrationTest {
                 .containsExactlyElementsOf(original.stream().map(RosterPlayerRequest::getPlayerId).toList());
     }
 
-    /** 선수 목록 저장에 실패하면 앞서 바꾼 버전과 기존 로스터 삭제도 되돌려야 한다. */
+    /** 다른 요청이 잠금을 얻는 시점에는 등록한 명단과 버전을 새 연결에서 읽을 수 있어야 한다. */
+    @Test
+    void submit은_명단을_커밋한_뒤_회원의_Redis_잠금을_해제한다() {
+        // given 일정 조회 중에 회원 잠금과 남은 시간을 확인하고 해제 직전의 저장 상태를 기록한다.
+        long memberId = 109;
+        var original = lineup(8600);
+        var atRelease = observeRelease(memberId, TransactionSynchronization.STATUS_COMMITTED);
+
+        // when 최초 등록을 커밋한다.
+        rosterService.submit(memberId, new RosterSubmitRequest(original));
+
+        // then 잠금을 풀기 전에 다른 연결에서도 초기 버전과 선수 14명이 보인다.
+        verify(lockManager).acquire("roster", 3L, memberId);
+        assertThat(redis.hasKey(rosterLockKey(memberId))).isFalse();
+        assertThat(atRelease).hasSize(1);
+        assertThat(atRelease.get(0).getVersion()).isZero();
+        assertThat(atRelease.get(0).getPlayers()).extracting(RosterPlayerResponse::getPlayerId)
+                .containsExactlyElementsOf(original.stream().map(RosterPlayerRequest::getPlayerId).toList());
+    }
+
+    /** 선수 배치에서 생긴 중복 오류를 회원의 당일 명단 재등록으로 잘못 알리지 않는다. */
+    @Test
+    void submit은_선수_배치_중복으로_실패하면_명단까지_되돌린다() {
+        // given 명단과 첫 투수까지 저장한 뒤 같은 투수를 다시 넣는다.
+        long memberId = 110;
+        var request = new RosterSubmitRequest(lineup(8700));
+        duplicateFirstPitcherOnInsert(8700L);
+
+        // when 선수 배치의 제약 위반은 로스터 재등록 예외로 바꾸지 않는다.
+        assertThatThrownBy(() -> rosterService.submit(memberId, request))
+                .isInstanceOf(DuplicateKeyException.class);
+
+        // then 명단이 남아 이후 등록을 막지 않아야 한다.
+        assertThat(rosterService.find(memberId, DATE)).isNull();
+    }
+
+    /** 새 선수 한 명을 저장한 뒤 실패해도 이전 버전과 전체 명단을 복구한 다음 잠금을 풀어야 한다. */
     @Test
     void update는_교체_실패_시_버전과_선수를_복구한다() {
         // given 서비스 트랜잭션의 롤백을 확인하려고 최초 등록은 미리 커밋한다.
@@ -118,18 +292,74 @@ class RosterVersionIntegrationTest {
         List<RosterPlayerRequest> original = lineup(3000);
         List<RosterPlayerRequest> changed = lineup(4000);
         long version = rosterService.submit(memberId, new RosterSubmitRequest(original)).getVersion();
-        doThrow(new IllegalStateException("lineup insert failed")).when(rosterPlayers).insertAll(anyList());
+        var atRelease = observeRelease(memberId, TransactionSynchronization.STATUS_ROLLED_BACK);
+        duplicateFirstPitcherOnInsert(4000L);
 
-        // when 기존 선수 삭제 후 새 명단을 저장할 때 실패한다.
+        // when 선수 배치 중복은 회원의 로스터 재등록 오류와 구분한다.
         assertThatThrownBy(() -> rosterService.update(memberId, new RosterSubmitRequest(changed, version)))
-                .isInstanceOf(IllegalStateException.class)
-                .hasMessage("lineup insert failed");
+                .isInstanceOf(DuplicateKeyException.class);
 
-        // then 새 트랜잭션에서 원래 버전과 선수 14명이 모두 보여야 한다.
-        var saved = rosterService.find(memberId, DATE);
-        assertThat(saved.getVersion()).isEqualTo(version);
-        assertThat(saved.getPlayers()).extracting(RosterPlayerResponse::getPlayerId)
+        // then 롤백 직후 잠금을 풀 때는 원래 버전과 선수 14명이 모두 보여야 한다.
+        verify(lockManager, times(2)).acquire("roster", 3L, memberId);
+        assertThat(redis.hasKey(rosterLockKey(memberId))).isFalse();
+        assertThat(atRelease).hasSize(1);
+        assertThat(atRelease.get(0).getVersion()).isEqualTo(version);
+        assertThat(atRelease.get(0).getPlayers()).extracting(RosterPlayerResponse::getPlayerId)
                 .containsExactlyElementsOf(original.stream().map(RosterPlayerRequest::getPlayerId).toList());
+    }
+
+    private void duplicateFirstPitcherOnInsert(long expectedPlayerId) {
+        doAnswer(invocation -> {
+            List<RosterPlayer> players = invocation.getArgument(0);
+
+            // 첫 투수를 실제로 저장한 뒤 전체 명단을 다시 넣어 MySQL의 중복 제약에 걸리게 한다.
+            rosterPlayers.insertAll(List.of(players.get(0)));
+            assertThat(rosterPlayers.findByRosterId(players.get(0).getRosterId()))
+                    .extracting(RosterPlayer::getPlayerId).containsExactly(expectedPlayerId);
+
+            return invocation.callRealMethod();
+        }).when(rosterPlayers).insertAll(argThat(players -> players.size() == 14));
+    }
+
+    private String rosterLockKey(long memberId) {
+        return redisProperties.getNamespace() + "::roster-" + memberId;
+    }
+
+    private List<RosterResponse> observeRelease(long memberId, int expectedStatus) {
+        String key = rosterLockKey(memberId);
+        List<Integer> completions = new ArrayList<>();
+        given(schedules.fetchFresh(DATE)).willAnswer(invocation -> {
+            assertThat(redis.getExpire(key, TimeUnit.MILLISECONDS)).isBetween(1L, 3000L);
+            // 서비스가 등록한 해제 콜백보다 먼저 실제 트랜잭션의 완료 상태를 기록한다.
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public int getOrder() {
+                    return Ordered.HIGHEST_PRECEDENCE;
+                }
+
+                @Override
+                public void afterCompletion(int status) {
+                    completions.add(status);
+                }
+            });
+
+            return List.of();
+        });
+
+        TransactionTemplate reader = new TransactionTemplate(transactions);
+        reader.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        List<RosterResponse> snapshots = new ArrayList<>();
+        doAnswer(invocation -> {
+            // 콜백에서 던진 예외는 Spring이 기록만 하므로 완료와 토큰 검증에 성공한 경우만 결과를 남긴다.
+            var saved = reader.execute(status -> rosterService.find(memberId, DATE));
+            boolean released = (boolean) invocation.callRealMethod();
+            if (released && completions.equals(List.of(expectedStatus)))
+                snapshots.add(saved);
+
+            return released;
+        }).when(lockManager).release(argThat(lock -> key.equals(lock.getKey())));
+
+        return snapshots;
     }
 
     /** 등록 뒤 비활성화된 선수도 기존 명단에는 남지만, 교체한 뒤 다시 영입할 수 없다. */
@@ -138,6 +368,7 @@ class RosterVersionIntegrationTest {
     void 비활성_선수는_조회와_교체가_가능하고_재등록은_거절한다() {
         // given 첫 번째 투수는 명단을 제출한 뒤 비활성화된다.
         long memberId = 103;
+        bypassRedisLock(memberId);
         List<RosterPlayerRequest> original = lineup(5100);
         List<RosterPlayerRequest> replacements = lineup(5200);
         rosterService.submit(memberId, new RosterSubmitRequest(original));
@@ -164,6 +395,7 @@ class RosterVersionIntegrationTest {
     void 저장한_명단의_프로필이_누락되면_조회와_교체를_중단한다() {
         // given 당일 프로필 중 기존 명단의 첫 투수 한 명만 누락시킨다.
         long memberId = 104;
+        bypassRedisLock(memberId);
         var saved = rosterService.submit(memberId, new RosterSubmitRequest(lineup(6100)));
         var replacements = new RosterSubmitRequest(lineup(6200), saved.getVersion());
         int dateId = DateIds.from(DATE);
