@@ -2,6 +2,7 @@ package com.kangworld.fantasybaseball.game.api;
 
 import static com.kangworld.fantasybaseball.support.AuthTestCookies.accessTokenCookie;
 import static com.kangworld.fantasybaseball.support.AuthTestCookies.trustedOrigin;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.BDDMockito.given;
 import static org.mockito.Mockito.doReturn;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -17,6 +18,8 @@ import java.util.List;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -202,6 +205,7 @@ class GameControllerTest {
                 .andExpect(status().isUnauthorized());
     }
 
+    /** 화면에서는 타자와 투수의 숫자 코드를 모두 선수 ID로 표시한다. */
     @Test
     void playerRecords는_당일_경기기록을_타자와_투수_단일_배열로_반환한다() throws Exception {
         // given
@@ -210,7 +214,7 @@ class GameControllerTest {
                 buildScheduleGame("game-1", KboGameStatus.READY),
                 buildScheduleGame("game-2", KboGameStatus.PLAYING)
         )).when(scheduleFetchService).fetch(TODAY);
-        doReturn(buildGameRecord()).when(gameRecordFetchService).fetch("game-2");
+        doReturn(buildGameRecord("78548", "63492")).when(gameRecordFetchService).fetch("game-2");
 
         // when then
         mockMvc.perform(get("/api/player-records")
@@ -230,6 +234,25 @@ class GameControllerTest {
                 .andExpect(jsonPath("$.data[1].er").value(1));
     }
 
+    /** 조회 DTO에서 선수 코드를 직접 읽다 실패하면 일부 선수만 응답하거나 정산 오류를 노출하지 않는다. */
+    @ParameterizedTest
+    @CsvSource({"'   ', 63492", "78548, '   '", "bad, 63492", "78548, bad"})
+    void playerRecords는_선수_코드_변환에_실패하면_서버_오류를_반환한다(
+            String batterCode, String pitcherCode) throws Exception {
+        // given 진행 중인 경기에서 타자나 투수 한 명의 코드가 잘못됐다.
+        String accessToken = jwtAccessTokenFactory.create(1L, "USER");
+        given(scheduleFetchService.fetch(TODAY)).willReturn(List.of(buildScheduleGame("game-2", KboGameStatus.PLAYING)));
+        given(gameRecordFetchService.fetch("game-2")).willReturn(buildGameRecord(batterCode, pitcherCode));
+
+        // when & then 숫자 변환 오류를 정산용 예외로 감싸지 않고 공통 서버 오류로 응답한다.
+        mockMvc.perform(get("/api/player-records").cookie(accessTokenCookie(accessToken)).with(trustedOrigin()))
+                .andExpect(status().isInternalServerError())
+                .andExpect(result -> assertThat(result.getResolvedException()).isExactlyInstanceOf(NumberFormatException.class))
+                .andExpect(jsonPath("$.code").value(500))
+                .andExpect(jsonPath("$.message").value("서버 오류가 발생했습니다."))
+                .andExpect(jsonPath("$.data").doesNotExist());
+    }
+
     private KboScheduleGame buildScheduleGame(String gameId, KboGameStatus status) {
         return KboScheduleGame.builder()
                 .gameId(gameId)
@@ -244,12 +267,12 @@ class GameControllerTest {
                 .build();
     }
 
-    private KboGameRecord buildGameRecord() {
+    private KboGameRecord buildGameRecord(String batterCode, String pitcherCode) {
         return KboGameRecord.builder()
                 .gameId("game-2")
                 .status(KboGameStatus.PLAYING)
                 .batterRecords(List.of(KboBatterRecord.builder()
-                        .playerCode("78548")
+                        .playerCode(batterCode)
                         .name("장성우")
                         .pos("C")
                         .ab(4)
@@ -262,7 +285,7 @@ class GameControllerTest {
                         .sb(0)
                         .build()))
                 .pitcherRecords(List.of(KboPitcherRecord.builder()
-                        .playerCode("63492")
+                        .playerCode(pitcherCode)
                         .name("김광현")
                         .inn("6")
                         .hit(4)

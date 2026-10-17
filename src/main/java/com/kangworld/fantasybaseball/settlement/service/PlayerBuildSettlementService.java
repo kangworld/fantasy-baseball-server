@@ -23,6 +23,7 @@ import com.kangworld.fantasybaseball.player.model.Player;
 import com.kangworld.fantasybaseball.player.model.PlayerPosition;
 import com.kangworld.fantasybaseball.player.model.PlayerStatus;
 import com.kangworld.fantasybaseball.player.model.PlayerType;
+import com.kangworld.fantasybaseball.point.service.PlayerGameRecordMapper;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -33,6 +34,7 @@ import lombok.extern.slf4j.Slf4j;
 public class PlayerBuildSettlementService {
 
     private final SettlementGameRecordService settlementGameRecordService;
+    private final PlayerGameRecordMapper playerGameRecordMapper;
     private final KboPlayerProfileFetcher playerProfileFetcher;
     private final PlayerDao playerDao;
     private final FantasyTime fantasyTime;
@@ -66,17 +68,18 @@ public class PlayerBuildSettlementService {
         List<KboBatterRecord> batterRecords = gameRecord.getBatterRecords() == null ? List.of() : gameRecord.getBatterRecords();
         List<KboPitcherRecord> pitcherRecords = gameRecord.getPitcherRecords() == null ? List.of() : gameRecord.getPitcherRecords();
 
-        // 한 경기 boxscore에서는 같은 선수가 같은 기록 목록에 중복 등장하지 않는 것을 기준으로 한다.
-        // 예상 밖 중복이 들어오면 player 생성 목적상 첫 record를 유지한다.
+        // 한 경기에서 같은 선수의 타자 기록이 여럿이면 첫 기록을 쓴다.
         Map<Long, KboBatterRecord> batterRecordByPlayerId = batterRecords.stream()
                 .collect(Collectors.toMap(
-                        record -> parsePlayerId(record.getPlayerCode(), record.getName()),
+                        record -> playerGameRecordMapper.parsePlayerId(record.getPlayerCode(), record.getName()),
                         Function.identity(),
                         (existing, ignored) -> existing
                 ));
+
+        // 투수 기록도 선수별로 첫 기록을 남겨 투타 양쪽에 등장한 선수를 찾는다.
         Map<Long, KboPitcherRecord> pitcherRecordByPlayerId = pitcherRecords.stream()
                 .collect(Collectors.toMap(
-                        record -> parsePlayerId(record.getPlayerCode(), record.getName()),
+                        record -> playerGameRecordMapper.parsePlayerId(record.getPlayerCode(), record.getName()),
                         Function.identity(),
                         (existing, ignored) -> existing
                 ));
@@ -162,20 +165,6 @@ public class PlayerBuildSettlementService {
                 .createdAt(now)
                 .updatedAt(now)
                 .build();
-    }
-
-    private long parsePlayerId(String playerCode, String playerName) {
-        if (playerCode == null || playerCode.isBlank()) {
-            log.warn("KBO record player code is empty. playerName={}", playerName);
-            throw new IllegalStateException("KBO 선수 ID가 비어 있습니다.");
-        }
-
-        try {
-            return Long.parseLong(playerCode);
-        } catch (NumberFormatException exception) {
-            log.warn("KBO record player code is invalid. playerCode={}, playerName={}", playerCode, playerName, exception);
-            throw new IllegalStateException("KBO 선수 ID 형식이 올바르지 않습니다.", exception);
-        }
     }
 
     private record PlayerAppearance(

@@ -11,8 +11,26 @@ import com.kangworld.fantasybaseball.external.kbo.model.KboPitcherRecord;
 import com.kangworld.fantasybaseball.point.model.BatterGameRecord;
 import com.kangworld.fantasybaseball.point.model.PitcherGameRecord;
 
+import lombok.extern.slf4j.Slf4j;
+
+@Slf4j
 @Component
 public class PlayerGameRecordMapper {
+
+    /** 선수 등록과 점수 정산에서 식별할 수 없는 선수를 만나면 저장 전에 정산을 중단한다. */
+    public long parsePlayerId(String playerCode, String playerName) {
+        if (playerCode == null || playerCode.isBlank()) {
+            log.warn("KBO record player code is empty. playerName={}", playerName);
+            throw new IllegalStateException("KBO 선수 ID가 비어 있습니다.");
+        }
+
+        try {
+            return Long.parseLong(playerCode);
+        } catch (NumberFormatException exception) {
+            log.warn("KBO record player code is invalid. playerCode={}, playerName={}", playerCode, playerName, exception);
+            throw new IllegalStateException("KBO 선수 ID 형식이 올바르지 않습니다.", exception);
+        }
+    }
 
     public List<BatterGameRecord> toBatterRecords(KboGameRecord gameRecord) {
         // 외부 KBO 타자 DTO를 포인트 계산 전용 내부 모델로 변환
@@ -31,7 +49,7 @@ public class PlayerGameRecordMapper {
     private BatterGameRecord toBatterRecord(KboGameRecord gameRecord, KboBatterRecord record) {
         return BatterGameRecord.builder()
                 .gameId(gameRecord.getGameId())
-                .playerId(parsePlayerId(record.getPlayerCode()))
+                .playerId(parsePlayerId(record.getPlayerCode(), record.getName()))
                 .playerName(record.getName())
                 .pos(record.getPos())
                 .ab(record.getAb())
@@ -52,7 +70,7 @@ public class PlayerGameRecordMapper {
     private PitcherGameRecord toPitcherRecord(KboGameRecord gameRecord, KboPitcherRecord record) {
         return PitcherGameRecord.builder()
                 .gameId(gameRecord.getGameId())
-                .playerId(parsePlayerId(record.getPlayerCode()))
+                .playerId(parsePlayerId(record.getPlayerCode(), record.getName()))
                 .playerName(record.getName())
                 .inn(record.getInn())
                 .hit(record.getHit())
@@ -98,14 +116,6 @@ public class PlayerGameRecordMapper {
         }
 
         return count;
-    }
-
-    private long parsePlayerId(String playerCode) {
-        // playerCode/pcode 기반 player_id
-        if (playerCode == null || playerCode.isBlank())
-            return 0;
-
-        return Long.parseLong(playerCode);
     }
 
     // KBO how 문자열 매핑

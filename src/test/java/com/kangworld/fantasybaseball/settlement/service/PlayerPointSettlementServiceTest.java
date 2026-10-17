@@ -2,163 +2,166 @@ package com.kangworld.fantasybaseball.settlement.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
 import static org.mockito.BDDMockito.given;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoInteractions;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Set;
 
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.extension.ExtendWith;
-import org.mockito.ArgumentCaptor;
-import org.mockito.InjectMocks;
-import org.mockito.Mock;
-import org.mockito.Spy;
-import org.mockito.junit.jupiter.MockitoExtension;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.transaction.annotation.Transactional;
 
-import com.kangworld.fantasybaseball.common.time.FantasyTime;
 import com.kangworld.fantasybaseball.external.kbo.model.KboBatterRecord;
 import com.kangworld.fantasybaseball.external.kbo.model.KboGameRecord;
+import com.kangworld.fantasybaseball.external.kbo.model.KboGameStatus;
 import com.kangworld.fantasybaseball.external.kbo.model.KboPitcherRecord;
+import com.kangworld.fantasybaseball.external.kbo.model.KboScheduleGame;
+import com.kangworld.fantasybaseball.external.kbo.service.KboGameRecordFetchService;
+import com.kangworld.fantasybaseball.external.kbo.service.KboScheduleFetchService;
 import com.kangworld.fantasybaseball.player.model.PlayerProfile;
-import com.kangworld.fantasybaseball.player.model.PlayerPosition;
 import com.kangworld.fantasybaseball.point.dao.PlayerDailyPointDao;
 import com.kangworld.fantasybaseball.point.dao.PlayerProfilePointDao;
-import com.kangworld.fantasybaseball.point.dao.PointRuleDao;
-import com.kangworld.fantasybaseball.point.model.BatterGameRecord;
-import com.kangworld.fantasybaseball.point.model.CalculatedPlayerPoint;
-import com.kangworld.fantasybaseball.point.model.PitcherGameRecord;
 import com.kangworld.fantasybaseball.point.model.PlayerDailyPoint;
-import com.kangworld.fantasybaseball.point.service.PlayerGameRecordMapper;
-import com.kangworld.fantasybaseball.point.service.PointCalculator;
+import com.kangworld.fantasybaseball.point.model.PlayerGamePoint;
 
-@ExtendWith(MockitoExtension.class)
+@SpringBootTest
+@ActiveProfiles("test")
+@Transactional
 class PlayerPointSettlementServiceTest {
 
-    @Mock
-    private SettlementGameRecordService settlementGameRecordService;
+    private static final LocalDate GAME_DATE = LocalDate.of(2026, 5, 11);
+    private static final LocalDate SETTLEMENT_DATE = LocalDate.of(2026, 5, 12);
+    private static final LocalDateTime NOW = SETTLEMENT_DATE.atTime(2, 0);
 
-    @Mock
-    private PointRuleDao pointRuleDao;
+    @Autowired private PlayerPointSettlementService service;
+    @Autowired private PlayerDailyPointDao dailyPoints;
+    @Autowired private PlayerProfilePointDao profiles;
 
-    @Mock
-    private PlayerDailyPointDao playerDailyPointDao;
+    @MockitoBean private KboScheduleFetchService schedules;
+    @MockitoBean private KboGameRecordFetchService records;
 
-    @Mock
-    private PlayerProfilePointDao playerProfilePointDao;
+    @BeforeEach
+    void setUp() {
+        given(schedules.fetchFresh(GAME_DATE)).willReturn(List.of(KboScheduleGame.builder()
+                .gameId("game-2").status(KboGameStatus.FINISHED).build()));
+    }
 
-    @Mock
-    private PlayerGameRecordMapper playerGameRecordMapper;
-
-    @Mock
-    private PointCalculator pointCalculator;
-
-    @Mock
-    private FantasyTime fantasyTime;
-
-    @Spy
-    private SettlementTransactionExecutor transactionExecutor = new SettlementTransactionExecutor();
-
-    @InjectMocks
-    private PlayerPointSettlementService playerPointSettlementService;
-
-    /** 기록 조회가 실패하면 현재 날짜의 선수 점수와 프로필을 쓰지 않아야 한다. */
+    /** 기록 조회에 실패한 날에는 이전 정산에서 저장한 점수와 프로필을 유지한다. */
     @Test
     void 경기_기록_조회가_실패하면_점수와_프로필을_쓰지_않는다() {
-        LocalDate gameDate = LocalDate.of(2026, 5, 11);
-        given(settlementGameRecordService.fetch(gameDate)).willThrow(new IllegalStateException("기록 누락"));
+        // given 이전 정산은 성공했고 이번에는 KBO 기록이 누락됐다.
+        insertPreviousSettlement();
+        given(records.fetchFresh("game-2")).willThrow(new IllegalStateException("기록 누락"));
 
-        assertThatThrownBy(() -> playerPointSettlementService.settle(gameDate.plusDays(1), gameDate))
-                .isInstanceOf(IllegalStateException.class);
-        verifyNoInteractions(playerDailyPointDao, playerProfilePointDao);
+        // when & then 재정산을 중단하고 기존 결과를 그대로 둔다.
+        assertThatThrownBy(() -> service.settle(SETTLEMENT_DATE, GAME_DATE))
+                .isInstanceOf(IllegalStateException.class).hasMessage("기록 누락");
+        assertPreviousSettlementUnchanged();
     }
 
-    /** 정산에 사용한 기록이 선수별 포인트로 저장되어야 한다. */
+    /** 투타 양쪽에 나온 선수는 같은 경기에서 얻은 점수를 합치고 출전 횟수는 한 번만 늘린다. */
     @Test
-    void settle은_정산용_경기_기록의_선수_포인트를_저장한다() {
-        // given
-        LocalDate settlementDate = LocalDate.of(2026, 5, 12);
-        LocalDate gameDate = LocalDate.of(2026, 5, 11);
-        LocalDateTime now = LocalDateTime.of(2026, 5, 12, 2, 0);
-        KboGameRecord finishedRecord = gameRecord("game-2");
-        KboGameRecord suspendedRecord = gameRecord("game-3");
-        BatterGameRecord batterRecord = BatterGameRecord.builder()
-                .gameId("game-2")
-                .playerId(100L)
-                .build();
-        PitcherGameRecord pitcherRecord = PitcherGameRecord.builder()
-                .gameId("game-2")
-                .playerId(100L)
-                .build();
-        given(settlementGameRecordService.fetch(gameDate)).willReturn(List.of(finishedRecord, suspendedRecord));
-        given(fantasyTime.getDateTime()).willReturn(now);
-        given(pointRuleDao.findAllActive()).willReturn(List.of());
-        given(playerGameRecordMapper.toBatterRecords(finishedRecord)).willReturn(List.of(batterRecord));
-        given(playerGameRecordMapper.toPitcherRecords(finishedRecord)).willReturn(List.of(pitcherRecord));
-        given(playerGameRecordMapper.toBatterRecords(suspendedRecord)).willReturn(List.of());
-        given(playerGameRecordMapper.toPitcherRecords(suspendedRecord)).willReturn(List.of());
-        given(pointCalculator.calculateBatter(batterRecord, List.of()))
-                .willReturn(new CalculatedPlayerPoint("game-2", 100L, 5));
-        given(pointCalculator.calculatePitcher(pitcherRecord, List.of()))
-                .willReturn(new CalculatedPlayerPoint("game-2", 100L, 2));
-        given(playerProfilePointDao.findByDateId(20260511)).willReturn(List.of(
-                profile(100L, 10, 2),
-                profile(200L, 30, 3)
-        ));
-        // when
-        playerPointSettlementService.settle(settlementDate, gameDate);
+    void settle은_같은_선수의_타격_4점과_투구_3점을_합산한다() {
+        // given 전날까지 두 번 출전해 10점을 얻은 선수가 2안타를 치고 1이닝을 던졌다.
+        profiles.insertAll(List.of(profile(20260511, 100L, 10, 2)));
+        givenRecord(batter("100", 2), pitcher("100", "1"));
 
-        // then
-        ArgumentCaptor<List<PlayerDailyPoint>> dailyPointsCaptor = ArgumentCaptor.forClass(List.class);
-        ArgumentCaptor<List<PlayerProfile>> profilesCaptor = ArgumentCaptor.forClass(List.class);
-        verify(playerDailyPointDao).upsertAll(dailyPointsCaptor.capture());
-        verify(playerProfilePointDao).insertAll(profilesCaptor.capture());
+        // when 실제 배점표에 따라 안타당 2점과 아웃당 1점을 더한다.
+        service.settle(SETTLEMENT_DATE, GAME_DATE);
 
-        assertThat(dailyPointsCaptor.getValue()).extracting(PlayerDailyPoint::getDateId)
-                .containsExactly(20260512);
-        assertThat(dailyPointsCaptor.getValue()).extracting(PlayerDailyPoint::getGameId)
-                .containsExactly("game-2");
-        assertThat(dailyPointsCaptor.getValue()).extracting(PlayerDailyPoint::getPlayerId)
-                .containsExactly(100L);
-        assertThat(dailyPointsCaptor.getValue()).extracting(PlayerDailyPoint::getPoint)
-                .containsExactly(7);
-        assertThat(profilesCaptor.getValue()).extracting(PlayerProfile::getPlayerId)
-                .containsExactly(100L, 200L);
-        assertThat(profilesCaptor.getValue()).extracting(PlayerProfile::getPoint)
-                .containsExactly(17, 30);
-        assertThat(profilesCaptor.getValue()).extracting(PlayerProfile::getPointGameCount)
-                .containsExactly(3, 3);
+        // then 경기 점수는 7점이고 누적 점수 17점을 출전 3회로 나누면 평균은 5점이다.
+        assertThat(dailyPoints.findGamePointsByPlayerIds(20260512, Set.of(100L)))
+                .containsExactly(new PlayerGamePoint(100L, "game-2", 7));
+        assertThat(profiles.findByDateId(20260512))
+                .extracting(PlayerProfile::getPlayerId, PlayerProfile::getPoint,
+                        PlayerProfile::getPointGameCount, PlayerProfile::getAvgPoint)
+                .containsExactly(tuple(100L, 17, 3, 5));
     }
 
-    private KboGameRecord gameRecord(String gameId) {
-        return KboGameRecord.builder()
-                .gameId(gameId)
-                .batterRecords(List.of(KboBatterRecord.builder()
-                        .playerCode("100")
-                        .name("타자")
-                        .teamCode("LG")
-                        .position(PlayerPosition.DH)
-                        .build()))
-                .pitcherRecords(List.of(KboPitcherRecord.builder()
-                        .playerCode("100")
-                        .name("투수")
-                        .teamCode("LG")
-                        .position(PlayerPosition.P)
-                        .build()))
-                .build();
+    /** 출전한 선수는 0점이어도 평균 계산에 포함하고 무출전 선수는 전날까지의 평균을 유지한다. */
+    @Test
+    void settle은_출전_0점과_무출전을_구분하고_신규_선수의_첫_출전도_센다() {
+        // given 기존 선수 100번은 무안타, 200번은 무출전이고 신규 투수 300번은 아웃을 잡지 못했다.
+        profiles.insertAll(List.of(profile(20260511, 100L, 30, 3), profile(20260511, 200L, 30, 3)));
+        givenRecord(batter("100", 0), pitcher("300", "0"));
+
+        // when 출전한 두 선수 모두 0점으로 정산한다.
+        service.settle(SETTLEMENT_DATE, GAME_DATE);
+
+        // then 무출전 선수의 경기 점수는 없고 신규 선수의 첫 프로필 비용은 2다.
+        assertThat(dailyPoints.findGamePointsByPlayerIds(20260512, Set.of(100L, 200L, 300L)))
+                .containsExactlyInAnyOrder(new PlayerGamePoint(100L, "game-2", 0), new PlayerGamePoint(300L, "game-2", 0));
+        assertThat(profiles.findByDateId(20260512))
+                .extracting(PlayerProfile::getPlayerId, PlayerProfile::getPoint, PlayerProfile::getPointGameCount,
+                        PlayerProfile::getAvgPoint, PlayerProfile::getCost)
+                .containsExactlyInAnyOrder(tuple(100L, 30, 4, 7, 10), tuple(200L, 30, 3, 10, 10), tuple(300L, 0, 1, 0, 2));
     }
 
-    private PlayerProfile profile(long playerId, int point, int pointGameCount) {
+    /** 선수 코드를 읽을 수 없으면 ID 0으로 점수를 쓰거나 기존 정산 내역을 삭제해서는 안 된다. */
+    @ParameterizedTest
+    @CsvSource({", 200, true", "100, '   ', true", "1A, 200, false", "100, 9223372036854775808, false"})
+    void settle은_첫_변환에서_코드_누락과_형식_오류를_구분하고_기존_정산을_유지한다(
+            String batterCode, String pitcherCode, boolean missing) {
+        // given 기존 결과가 있는 날짜에 잘못된 타자 또는 투수 코드가 들어왔다.
+        insertPreviousSettlement();
+        givenRecord(batter(batterCode, 2), pitcher(pitcherCode, "1"));
+
+        // when 빈 코드는 누락으로 알리고 형식 오류에는 숫자 변환 실패 원인을 남긴다.
+        var failure = assertThatThrownBy(() -> service.settle(SETTLEMENT_DATE, GAME_DATE))
+                .isInstanceOf(IllegalStateException.class);
+        if (missing) {
+            failure.hasMessage("KBO 선수 ID가 비어 있습니다.").hasNoCause();
+        } else {
+            failure.hasMessage("KBO 선수 ID 형식이 올바르지 않습니다.").hasCauseInstanceOf(NumberFormatException.class);
+        }
+
+        // then 같은 트랜잭션에서 읽어 롤백 전에 기존 점수나 프로필을 지운 경우도 검출한다.
+        assertPreviousSettlementUnchanged();
+    }
+
+    private void insertPreviousSettlement() {
+        dailyPoints.upsertAll(List.of(PlayerDailyPoint.builder().dateId(20260512).gameId("game-2")
+                .playerId(100L).point(9).createdAt(NOW).updatedAt(NOW).build()));
+        profiles.insertAll(List.of(profile(20260512, 100L, 18, 3)));
+    }
+
+    private void assertPreviousSettlementUnchanged() {
+        assertThat(dailyPoints.findGamePointsByPlayerIds(20260512, Set.of(0L, 100L, 200L)))
+                .containsExactly(new PlayerGamePoint(100L, "game-2", 9));
+        assertThat(profiles.findByDateId(20260512))
+                .extracting(PlayerProfile::getPlayerId, PlayerProfile::getPoint, PlayerProfile::getPointGameCount,
+                        PlayerProfile::getAvgPoint, PlayerProfile::getCost)
+                .containsExactly(tuple(100L, 18, 3, 6, 10));
+    }
+
+    private void givenRecord(KboBatterRecord batter, KboPitcherRecord pitcher) {
+        given(records.fetchFresh("game-2")).willReturn(KboGameRecord.builder()
+                .gameId("game-2").status(KboGameStatus.FINISHED).completeBoxScore(true)
+                .batterRecords(List.of(batter)).pitcherRecords(List.of(pitcher)).build());
+    }
+
+    private KboBatterRecord batter(String code, int hits) {
+        return KboBatterRecord.builder().playerCode(code).name("타자").ab(2).hit(hits).build();
+    }
+
+    private KboPitcherRecord pitcher(String code, String innings) {
+        return KboPitcherRecord.builder().playerCode(code).name("투수").inn(innings).build();
+    }
+
+    private PlayerProfile profile(int dateId, long playerId, int point, int pointGameCount) {
         return PlayerProfile.builder()
-                .dateId(20260511)
-                .playerId(playerId)
-                .cost(10)
-                .point(point)
-                .avgPoint(point / pointGameCount)
-                .pointGameCount(pointGameCount)
-                .build();
+                .dateId(dateId).playerId(playerId).cost(10)
+                .point(point).avgPoint(point / pointGameCount).pointGameCount(pointGameCount)
+                .createdAt(NOW).updatedAt(NOW).build();
     }
 
 }
