@@ -3,7 +3,6 @@ package com.kangworld.fantasybaseball.game.service.impl;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.Set;
-import java.util.function.Predicate;
 import java.util.stream.Stream;
 
 import org.springframework.stereotype.Service;
@@ -68,7 +67,7 @@ public class GameServiceImpl implements GameService {
 
     @Override
     public List<PlayerRecordResponse> findTodayPlayerRecords() {
-        return findTodayPlayerRecords(record -> true);
+        return streamTodayPlayerRecords().toList();
     }
 
     @Override
@@ -76,21 +75,24 @@ public class GameServiceImpl implements GameService {
         if (playerIds.isEmpty())
             return List.of();
 
-        return findTodayPlayerRecords(record -> playerIds.contains(record.getPlayerId()));
-    }
-
-    private List<PlayerRecordResponse> findTodayPlayerRecords(Predicate<PlayerRecordResponse> filter) {
-        // 선수 기록 조회는 화면 확인용이라 진행/종료/중단 경기까지 허용하고, 정산 필터는 배치에서 별도로 적용한다.
-        return scheduleFetchService.fetch(fantasyTime.now()).stream()
-                .filter(this::supportsPlayerRecordLookup)
-                .map(KboScheduleGame::getGameId)
-                .map(gameRecordFetchService::fetch)
-                .flatMap(this::toPlayerRecords)
-                .filter(filter)
+        return streamTodayPlayerRecords()
+                .filter(record -> playerIds.contains(record.getPlayerId()))
                 .toList();
     }
 
-    private boolean supportsPlayerRecordLookup(KboScheduleGame game) {
+    private Stream<PlayerRecordResponse> streamTodayPlayerRecords() {
+        // 화면에서는 캐시가 갱신되는 동안 직전 일정과 기록을 보여 줄 수 있다.
+        List<KboScheduleGame> schedule = scheduleFetchService.fetch(fantasyTime.now());
+
+        // 종료·서스펜디드 경기와 함께 진행 중인 경기의 선수 기록도 보여 준다.
+        return schedule.stream()
+                .filter(this::canShowPlayerRecords)
+                .map(KboScheduleGame::getGameId)
+                .map(gameRecordFetchService::fetch)
+                .flatMap(this::toPlayerRecords);
+    }
+
+    private boolean canShowPlayerRecords(KboScheduleGame game) {
         KboGameStatus status = game.getStatus();
 
         return status == KboGameStatus.PLAYING || status == KboGameStatus.FINISHED || status == KboGameStatus.SUSPENDED;

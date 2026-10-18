@@ -90,6 +90,7 @@ public class KboGameRecordApiFetcher implements KboGameRecordFetcher {
     }
 
     private boolean hasBoxScoreForBothTeams(RecordDataResponse recordData) {
+        // 빈 목록도 응답에 포함된 자료다. 타자와 투수 기록이 실제로 있는지는 정산할 때 확인한다.
         return recordData.battersBoxscore != null && recordData.pitchersBoxscore != null
                 && recordData.battersBoxscore.away != null && recordData.battersBoxscore.home != null
                 && recordData.pitchersBoxscore.away != null && recordData.pitchersBoxscore.home != null;
