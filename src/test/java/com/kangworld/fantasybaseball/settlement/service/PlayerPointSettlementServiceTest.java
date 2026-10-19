@@ -87,6 +87,22 @@ class PlayerPointSettlementServiceTest {
                 .containsExactly(tuple(100L, 17, 3, 5));
     }
 
+    /** 같은 경기에서도 장타 추가점은 타자에게, QS+와 자책점 감점은 투수에게만 반영한다. */
+    @Test
+    void settle은_2루타와_QS플러스를_선수별로_정산한다() {
+        // given 타자는 2루타 한 개를 쳤고 투수는 7이닝에 3자책점을 기록했다.
+        var batter = KboBatterRecord.builder().playerCode("100").ab(1).hit(1).paResults(List.of("우중2")).build();
+        var pitcher = KboPitcherRecord.builder().playerCode("200").inn("7").er(3).build();
+        givenRecord(batter, pitcher);
+
+        // when DB에서 읽은 활성 규칙으로 두 선수의 점수를 계산한다.
+        service.settle(SETTLEMENT_DATE, GAME_DATE);
+
+        // then 타자는 안타 2점과 추가 2점, 투수는 아웃 21점과 QS+ 6점에서 자책점 9점을 뺀다.
+        assertThat(dailyPoints.findGamePointsByPlayerIds(20260512, Set.of(100L, 200L)))
+                .containsExactlyInAnyOrder(new PlayerGamePoint(100L, "game-2", 4), new PlayerGamePoint(200L, "game-2", 18));
+    }
+
     /** 출전한 선수는 0점이어도 평균 계산에 포함하고 무출전 선수는 전날까지의 평균을 유지한다. */
     @Test
     void settle은_출전_0점과_무출전을_구분하고_신규_선수의_첫_출전도_센다() {

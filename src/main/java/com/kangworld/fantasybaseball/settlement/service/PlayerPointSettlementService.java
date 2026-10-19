@@ -76,12 +76,15 @@ public class PlayerPointSettlementService {
             int dateId,
             List<KboGameRecord> gameRecords,
             LocalDateTime now) {
-        // 배점 룰은 한 번만 조회한다.
+        // 하루 동안 치른 모든 경기에 같은 배점을 쓰도록 활성 규칙을 한 번만 읽는다.
         Map<PlayerType, List<PointRule>> rulesByType = pointRuleDao.findAllActive().stream()
                 .collect(Collectors.groupingBy(PointRule::getPlayerType));
+
+        // 활성 배점이 없는 유형도 출전한 선수에게 0점을 기록한다.
         List<PointRule> batterRules = rulesByType.getOrDefault(PlayerType.BATTER, List.of());
         List<PointRule> pitcherRules = rulesByType.getOrDefault(PlayerType.PITCHER, List.of());
 
+        // 투타 점수는 같은 경기와 선수끼리만 더해 더블헤더 두 경기의 점수를 구분한다.
         Map<DailyPointKey, Integer> pointByKey = gameRecords.stream()
                 .flatMap(gameRecord -> calculateGamePoints(gameRecord, batterRules, pitcherRules))
                 .collect(Collectors.groupingBy(
@@ -109,10 +112,11 @@ public class PlayerPointSettlementService {
             KboGameRecord gameRecord,
             List<PointRule> batterRules,
             List<PointRule> pitcherRules) {
-        // 같은 선수의 타자/투수 점수는 이후 playerId 기준으로 합산한다.
+        // 투수도 타석에 섰다면 타자 배점으로 타격 점수를 계산한다.
         Stream<CalculatedPlayerPoint> batterPoints = playerGameRecordMapper.toBatterRecords(gameRecord).stream()
                 .map(record -> pointCalculator.calculateBatter(record, batterRules));
 
+        // 같은 선수의 투구 기록에는 투수 배점만 적용한다.
         Stream<CalculatedPlayerPoint> pitcherPoints = playerGameRecordMapper.toPitcherRecords(gameRecord).stream()
                 .map(record -> pointCalculator.calculatePitcher(record, pitcherRules));
 
