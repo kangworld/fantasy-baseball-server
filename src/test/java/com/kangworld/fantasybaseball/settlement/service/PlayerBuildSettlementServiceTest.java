@@ -3,8 +3,12 @@ package com.kangworld.fantasybaseball.settlement.service;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.tuple;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.BDDMockito.given;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -16,10 +20,12 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.transaction.annotation.Transactional;
 
 import com.kangworld.fantasybaseball.external.kbo.fetcher.KboPlayerProfileFetcher;
@@ -49,8 +55,9 @@ class PlayerBuildSettlementServiceTest {
     private static final LocalDateTime NOW = GAME_DATE.plusDays(1).atTime(2, 0);
 
     @Autowired private PlayerBuildSettlementService service;
-    @Autowired private PlayerDao players;
     @Autowired private PlayerProfilePointDao profiles;
+    @MockitoSpyBean private PlayerDao players;
+    @MockitoSpyBean private SettlementTransactionExecutor transactions;
 
     @MockitoBean private KboScheduleFetchService schedules;
     @MockitoBean private KboGameRecordFetchService records;
@@ -81,22 +88,149 @@ class PlayerBuildSettlementServiceTest {
         verifyNoInteractions(playerProfileFetcher);
     }
 
+    /** 타자 명단에만 등장해도 수비 위치가 투수라면 투수로 등록한다. */
+    @Test
+    void settle은_타격_기록의_포지션이_투수면_프로필_조회_없이_투수로_등록한다() {
+        // given 100번은 타격 기록에만 있고 투구 기록에는 200번만 있다.
+        var batter = KboBatterRecord.builder().playerCode("100").name("대타")
+                .position(PlayerPosition.P).teamCode("LG").build();
+        givenRecord(batter, pitcher("200", "선발"));
+
+        // when 투수 포지션으로 타석에 선 선수를 등록한다.
+        service.settle(GAME_DATE);
+
+        // then 투구 기록과 겹치지 않아 시즌 프로필은 필요 없다.
+        verifyNoInteractions(playerProfileFetcher);
+        profiles.insertAll(List.of(profile(100L)));
+        assertThat(players.findSummariesByPlayerIds(20260603, Set.of(100L))).singleElement()
+                .extracting(PlayerSummary::getType, PlayerSummary::getPosition)
+                .containsExactly(PlayerType.PITCHER, PlayerPosition.P);
+    }
+
+    /** 한 경기 안에서 같은 선수의 기록이 반복돼도 처음 나온 이름으로 한 번만 저장한다. */
+    @Test
+    void settle은_같은_경기의_타자와_투수_중복을_각각_첫_기록으로_정리한다() {
+        // given 두 번째 기록은 이름을 다르게 둬 마지막 기록을 쓰면 실패하도록 한다.
+        given(records.fetchFresh("game-2")).willReturn(game("game-2",
+                List.of(batter("100", "첫 타자"), batter("100", "다음 타자")),
+                List.of(pitcher("200", "첫 투수"), pitcher("200", "다음 투수"))));
+
+        // when 타자와 투수 명단 안의 중복을 각각 처리한다.
+        service.settle(GAME_DATE);
+
+        // then 일괄 저장 자체에 중복이 없는지와 실제로 남은 두 선수의 이름을 모두 확인한다.
+        verifyNoInteractions(playerProfileFetcher);
+        assertSingleBatch(100L, 200L);
+        profiles.insertAll(List.of(profile(100L), profile(200L)));
+        assertThat(players.findSummariesByPlayerIds(20260603, Set.of(100L, 200L)))
+                .extracting(PlayerSummary::getId, PlayerSummary::getName)
+                .containsExactlyInAnyOrder(tuple(100L, "첫 타자"), tuple(200L, "첫 투수"));
+    }
+
     /** 같은 선수가 투타 양쪽에 나오면 프로필의 주 포지션으로 한 명만 등록한다. */
     @Test
     void settle은_투타_기록이_모두_있는_선수는_프로필_API의_주_포지션으로_저장한다() {
         // given 투타 기록의 코드가 같고 프로필에는 2루수로 등록돼 있다.
-        givenRecord(batter("78168", "강승호"), pitcher("78168", "강승호"));
+        givenRecord(batter("78168", "타자명"), pitcher("78168", "투수명"));
         given(playerProfileFetcher.fetch(2026, 78168L)).willReturn(Optional.of(KboPlayerProfile.builder()
                 .playerId(78168L).name("강승호").type(PlayerType.BATTER).position(PlayerPosition.B2).build()));
 
         // when 두 기록에서 선수 한 명을 식별한다.
         service.settle(GAME_DATE);
 
-        // then 지명타자나 투수로 남지 않아야 한다.
+        // then 이름과 포지션은 프로필에서, 소속 팀은 타격 기록에서 읽는다.
+        verify(playerProfileFetcher).fetch(2026, 78168L);
+        assertSingleBatch(78168L);
         profiles.insertAll(List.of(profile(78168L)));
         assertThat(players.findSummariesByPlayerIds(20260603, Set.of(78168L))).singleElement()
-                .extracting(PlayerSummary::getType, PlayerSummary::getPosition)
-                .containsExactly(PlayerType.BATTER, PlayerPosition.B2);
+                .extracting(PlayerSummary::getName, PlayerSummary::getType, PlayerSummary::getPosition, PlayerSummary::getTeamCode)
+                .containsExactly("강승호", PlayerType.BATTER, PlayerPosition.B2, "LG");
+    }
+
+    /** 첫 경기에서 등록 정보를 확정한 선수는 두 번째 경기에서 투타를 겸해도 프로필이 필요 없다. */
+    @Test
+    void settle은_첫_경기의_선수_정보를_유지하고_둘째_경기의_신규_선수만_추가한다() {
+        // given 100번은 둘째 경기에서 투타를 겸하고 첫 경기 투수 200번은 둘째 경기에서 타석에 선다.
+        givenDoubleheader(
+                game("first", List.of(batter("100", "첫 타자")), List.of(pitcher("200", "첫 투수"))),
+                game("second", List.of(batter("100", "두 번째 타자"), batter("200", "대타")),
+                        List.of(pitcher("100", "구원"), pitcher("300", "새 투수"))));
+
+        // when 더블헤더 두 경기를 함께 정산한다.
+        service.settle(GAME_DATE);
+
+        // then 두 경기에 걸쳐 타격과 투구 기록이 생긴 선수도 처음 출전한 경기의 정보를 쓴다.
+        verifyNoInteractions(playerProfileFetcher);
+        assertSingleBatch(100L, 200L, 300L);
+        profiles.insertAll(List.of(profile(100L), profile(200L), profile(300L)));
+        assertThat(players.findSummariesByPlayerIds(20260603, Set.of(100L, 200L, 300L)))
+                .extracting(PlayerSummary::getId, PlayerSummary::getName, PlayerSummary::getType, PlayerSummary::getTeamCode)
+                .containsExactlyInAnyOrder(tuple(100L, "첫 타자", PlayerType.BATTER, "LG"),
+                        tuple(200L, "첫 투수", PlayerType.PITCHER, "SSG"),
+                        tuple(300L, "새 투수", PlayerType.PITCHER, "SSG"));
+    }
+
+    /** 두 경기 모두 투타 기록이 있는 선수는 한 번만 조회하고 둘째 경기에서 처음 나온 선수도 확인한다. */
+    @Test
+    void settle은_겸업_선수의_프로필을_한_번씩_확인한_뒤_일괄_저장한다() {
+        // given 100번은 두 경기 모두, 300번은 둘째 경기에서만 투타를 겸한다.
+        givenDoubleheader(
+                game("first", List.of(batter("100", "타자")), List.of(pitcher("100", "투수"))),
+                game("second", List.of(batter("100", "타자"), batter("300", "신규 타자")),
+                        List.of(pitcher("100", "투수"), pitcher("300", "신규 투수"))));
+        given(playerProfileFetcher.fetch(2026, 100L)).willReturn(Optional.of(KboPlayerProfile.builder()
+                .playerId(100L).name("첫 선수").type(PlayerType.PITCHER).position(PlayerPosition.P).build()));
+        given(playerProfileFetcher.fetch(2026, 300L)).willReturn(Optional.of(KboPlayerProfile.builder()
+                .playerId(300L).name("새 선수").type(PlayerType.BATTER).position(PlayerPosition.SS).build()));
+
+        // when 시즌 프로필로 두 선수의 등록 정보를 확인한다.
+        service.settle(GAME_DATE);
+
+        // then 첫 선수의 프로필을 다시 요청하지 않고 외부 조회가 모두 끝나야 저장을 시작한다.
+        var order = inOrder(playerProfileFetcher, transactions);
+        order.verify(playerProfileFetcher).fetch(2026, 100L);
+        order.verify(playerProfileFetcher).fetch(2026, 300L);
+        order.verify(transactions).execute(any());
+        verifyNoMoreInteractions(playerProfileFetcher);
+        assertSingleBatch(100L, 300L);
+        profiles.insertAll(List.of(profile(100L), profile(300L)));
+        assertThat(players.findSummariesByPlayerIds(20260603, Set.of(100L, 300L)))
+                .extracting(PlayerSummary::getId, PlayerSummary::getName, PlayerSummary::getType, PlayerSummary::getPosition)
+                .containsExactlyInAnyOrder(tuple(100L, "첫 선수", PlayerType.PITCHER, PlayerPosition.P),
+                        tuple(300L, "새 선수", PlayerType.BATTER, PlayerPosition.SS));
+    }
+
+    /** 둘째 경기의 신규 겸업 선수에게 필요한 프로필이 없으면 첫 경기 선수도 저장하지 않는다. */
+    @Test
+    void settle은_필수_프로필이_없으면_저장_트랜잭션을_시작하지_않는다() {
+        // given 첫 경기에는 일반 타자와 투수만 있고 둘째 경기에서 처음 나온 300번의 프로필은 없다.
+        givenDoubleheader(
+                game("first", List.of(batter("100", "타자")), List.of(pitcher("200", "투수"))),
+                game("second", List.of(batter("300", "신규 타자")), List.of(pitcher("300", "신규 투수"))));
+        given(playerProfileFetcher.fetch(2026, 300L)).willReturn(Optional.empty());
+
+        // when 첫 경기 처리가 끝난 뒤 두 번째 경기에서 프로필 누락을 발견한다.
+        assertThatThrownBy(() -> service.settle(GAME_DATE)).isInstanceOf(IllegalStateException.class)
+                .hasMessage("투타 기록이 모두 존재하는 선수의 프로필을 조회하지 못했습니다. playerId=300");
+
+        // then 300번만 조회했고 첫 경기 선수도 저장 단계에 넘기지 않았다.
+        verify(playerProfileFetcher).fetch(2026, 300L);
+        verifyNoMoreInteractions(playerProfileFetcher);
+        verifyNoInteractions(transactions, players);
+    }
+
+    /** 앞 경기에 나온 선수들이 다시 출전해도 둘째 경기의 모든 선수 코드를 확인해야 한다. */
+    @Test
+    void settle은_뒤_경기에서_잘못된_코드를_발견하면_앞_경기도_저장하지_않는다() {
+        // given 두 번째 경기의 마지막 투수 코드만 숫자가 아니다.
+        givenDoubleheader(
+                game("first", List.of(batter("100", "타자")), List.of(pitcher("200", "투수"))),
+                game("second", List.of(batter("100", "타자")), List.of(pitcher("200", "투수"), pitcher("X", "구원"))));
+
+        // when & then 형식 오류가 나면 일괄 저장도 프로필 조회도 시작하지 않는다.
+        assertThatThrownBy(() -> service.settle(GAME_DATE)).isInstanceOf(IllegalStateException.class)
+                .hasMessage("KBO 선수 ID 형식이 올바르지 않습니다.").hasCauseInstanceOf(NumberFormatException.class);
+        verifyNoInteractions(transactions, players, playerProfileFetcher);
     }
 
     /** 코드가 잘못된 선수가 한 명이라도 있으면 기존 선수의 정보도 덮어쓰지 않는다. */
@@ -120,16 +254,34 @@ class PlayerBuildSettlementServiceTest {
         }
 
         // then 활성 여부와 관계없이 기존 선수 한 명만 원래 이름과 포지션으로 남는다.
-        verifyNoInteractions(playerProfileFetcher);
+        verifyNoInteractions(playerProfileFetcher, transactions);
         assertThat(players.findSavedRosterSummaries(20260603, Set.of(0L, 100L, 200L)))
                 .extracting(PlayerSummary::getId, PlayerSummary::getName, PlayerSummary::getPosition)
                 .containsExactly(tuple(100L, "기존 선수", PlayerPosition.C));
     }
 
     private void givenRecord(KboBatterRecord batter, KboPitcherRecord pitcher) {
-        given(records.fetchFresh("game-2")).willReturn(KboGameRecord.builder()
-                .gameId("game-2").status(KboGameStatus.FINISHED).completeBoxScore(true)
-                .batterRecords(List.of(batter)).pitcherRecords(List.of(pitcher)).build());
+        given(records.fetchFresh("game-2")).willReturn(game("game-2", List.of(batter), List.of(pitcher)));
+    }
+
+    private void givenDoubleheader(KboGameRecord first, KboGameRecord second) {
+        given(schedules.fetchFresh(GAME_DATE)).willReturn(List.of(
+                KboScheduleGame.builder().gameId(first.getGameId()).status(KboGameStatus.FINISHED).build(),
+                KboScheduleGame.builder().gameId(second.getGameId()).status(KboGameStatus.FINISHED).build()));
+        given(records.fetchFresh(first.getGameId())).willReturn(first);
+        given(records.fetchFresh(second.getGameId())).willReturn(second);
+    }
+
+    private KboGameRecord game(String id, List<KboBatterRecord> batters, List<KboPitcherRecord> pitchers) {
+        return KboGameRecord.builder().gameId(id).status(KboGameStatus.FINISHED).completeBoxScore(true)
+                .batterRecords(batters).pitcherRecords(pitchers).build();
+    }
+
+    private void assertSingleBatch(Long... expectedIds) {
+        // 같은 ID를 여러 번 써도 upsert 결과만 보면 중복을 알 수 없다.
+        ArgumentCaptor<List<Player>> batch = ArgumentCaptor.captor();
+        verify(players).upsertAll(batch.capture());
+        assertThat(batch.getValue()).extracting(Player::getId).containsExactlyInAnyOrder(expectedIds);
     }
 
     private PlayerProfile profile(long playerId) {

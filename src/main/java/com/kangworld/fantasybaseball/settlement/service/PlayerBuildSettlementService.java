@@ -2,13 +2,12 @@ package com.kangworld.fantasybaseball.settlement.service;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.Function;
-import java.util.stream.Collectors;
-import java.util.stream.Stream;
 
 import org.springframework.stereotype.Service;
 
@@ -41,101 +40,94 @@ public class PlayerBuildSettlementService {
     private final SettlementTransactionExecutor transactionExecutor;
 
     public void settle(LocalDate targetDate) {
+        // 정산할 경기의 기록이 모두 확정된 뒤에 출전 선수를 고른다.
         List<KboGameRecord> gameRecords = settlementGameRecordService.fetch(targetDate);
 
-        // KBO 일정, 기록, 선수 프로필 호출을 모두 끝낸 뒤 DB 쓰기만 트랜잭션으로 실행한다.
+        // 처음 출전한 경기에서 투타 기록이 모두 있는 선수는 시즌 프로필로 등록 정보를 확인한다.
         List<Player> players = buildAppearedPlayers(targetDate.getYear(), gameRecords);
+
+        // 외부 프로필 조회가 모두 끝나야 선수 일괄 저장을 시작한다.
         transactionExecutor.execute(() -> playerDao.upsertAll(players));
     }
 
     private List<Player> buildAppearedPlayers(int season, List<KboGameRecord> gameRecords) {
         LocalDateTime now = fantasyTime.getDateTime();
-        Map<Long, PlayerAppearance> appearanceByPlayerId = gameRecords.stream()
-                .flatMap(gameRecord -> toAppearances(season, gameRecord))
-                .collect(Collectors.toMap(
-                        PlayerAppearance::playerId,
-                        Function.identity(),
-                        // 같은 선수가 더블헤더 등으로 하루에 여러 번 잡혀도 player 해석은 첫 값을 유지한다.
-                        (existing, ignored) -> existing
-                ));
+        Set<Long> appearedIds = new HashSet<>();
+        List<Player> players = new ArrayList<>();
 
-        return appearanceByPlayerId.values().stream()
-                .map(appearance -> toPlayer(appearance, now))
-                .toList();
+        for (KboGameRecord game : gameRecords) {
+            // 앞 경기에 출전한 선수도 이번 경기의 타자 코드를 확인하고 첫 타격 기록을 남긴다.
+            Map<Long, KboBatterRecord> batters = firstBatterRecords(game.getBatterRecords());
+
+            // 같은 경기에서 투구도 했는지 확인하려면 투수 코드까지 먼저 읽어야 한다.
+            Map<Long, KboPitcherRecord> pitchers = firstPitcherRecords(game.getPitcherRecords());
+
+            for (var entry : batters.entrySet()) {
+                long playerId = entry.getKey();
+
+                // 더블헤더에서도 처음 출전한 경기의 등록 정보를 유지한다.
+                if (!appearedIds.add(playerId))
+                    continue;
+
+                boolean pitched = pitchers.containsKey(playerId);
+
+                // 같은 경기에서 투구도 했다면 KBO 프로필을 조회해 선수 유형을 정한다.
+                players.add(buildPlayerFromBattingRecord(season, playerId, entry.getValue(), pitched, now));
+            }
+
+            // 앞 경기에 나왔거나 이번 경기에서 타격도 한 선수는 이미 등록 대상에 포함됐다.
+            for (var entry : pitchers.entrySet()) {
+                long playerId = entry.getKey();
+                if (!appearedIds.add(playerId))
+                    continue;
+
+                KboPitcherRecord pitcher = entry.getValue();
+                players.add(toPlayer(playerId, pitcher.getName(), PlayerType.PITCHER, PlayerPosition.P,
+                        pitcher.getTeamCode(), now));
+            }
+        }
+
+        return players;
     }
 
-    private Stream<PlayerAppearance> toAppearances(int season, KboGameRecord gameRecord) {
-        List<KboBatterRecord> batterRecords = gameRecord.getBatterRecords() == null ? List.of() : gameRecord.getBatterRecords();
-        List<KboPitcherRecord> pitcherRecords = gameRecord.getPitcherRecords() == null ? List.of() : gameRecord.getPitcherRecords();
+    private Map<Long, KboBatterRecord> firstBatterRecords(List<KboBatterRecord> records) {
+        Map<Long, KboBatterRecord> batters = new LinkedHashMap<>();
+        for (KboBatterRecord record : records) {
+            long playerId = playerGameRecordMapper.parsePlayerId(record.getPlayerCode(), record.getName());
+            batters.putIfAbsent(playerId, record);
+        }
 
-        // 한 경기에서 같은 선수의 타자 기록이 여럿이면 첫 기록을 쓴다.
-        Map<Long, KboBatterRecord> batterRecordByPlayerId = batterRecords.stream()
-                .collect(Collectors.toMap(
-                        record -> playerGameRecordMapper.parsePlayerId(record.getPlayerCode(), record.getName()),
-                        Function.identity(),
-                        (existing, ignored) -> existing
-                ));
-
-        // 투수 기록도 선수별로 첫 기록을 남겨 투타 양쪽에 등장한 선수를 찾는다.
-        Map<Long, KboPitcherRecord> pitcherRecordByPlayerId = pitcherRecords.stream()
-                .collect(Collectors.toMap(
-                        record -> playerGameRecordMapper.parsePlayerId(record.getPlayerCode(), record.getName()),
-                        Function.identity(),
-                        (existing, ignored) -> existing
-                ));
-
-        // 타자/투수 한쪽에만 있는 선수와 양쪽 기록이 모두 있는 선수를 한 루프에서 해석한다.
-        Set<Long> playerIds = new HashSet<>(batterRecordByPlayerId.keySet());
-        playerIds.addAll(pitcherRecordByPlayerId.keySet());
-
-        return playerIds.stream()
-                .map(playerId -> toAppearance(
-                        season,
-                        playerId,
-                        batterRecordByPlayerId.get(playerId),
-                        pitcherRecordByPlayerId.get(playerId)));
+        return batters;
     }
 
-    private PlayerAppearance toAppearance(
-            int season,
-            long playerId,
-            KboBatterRecord batterRecord,
-            KboPitcherRecord pitcherRecord) {
-        if (batterRecord != null && pitcherRecord != null)
-            return resolveDualRecordAppearance(season, playerId, batterRecord.getTeamCode());
+    private Map<Long, KboPitcherRecord> firstPitcherRecords(List<KboPitcherRecord> records) {
+        Map<Long, KboPitcherRecord> pitchers = new LinkedHashMap<>();
+        for (KboPitcherRecord record : records) {
+            long playerId = playerGameRecordMapper.parsePlayerId(record.getPlayerCode(), record.getName());
+            pitchers.putIfAbsent(playerId, record);
+        }
 
-        if (batterRecord != null)
-            return toBatterAppearance(playerId, batterRecord);
-
-        return toPitcherAppearance(playerId, pitcherRecord);
+        return pitchers;
     }
 
-    private PlayerAppearance toBatterAppearance(long playerId, KboBatterRecord record) {
-        PlayerPosition position = record.getPosition();
+    private Player buildPlayerFromBattingRecord(
+            int season, long playerId, KboBatterRecord batter, boolean pitched, LocalDateTime now) {
+        if (pitched) {
+            // 이름과 주 포지션은 프로필에서, 소속 팀은 타격 기록에서 가져온다.
+            KboPlayerProfile profile = fetchPlayerProfile(season, playerId);
 
-        return new PlayerAppearance(
-                playerId,
-                record.getName(),
-                position == PlayerPosition.P ? PlayerType.PITCHER : PlayerType.BATTER,
-                position,
-                record.getTeamCode()
-        );
+            return toPlayer(playerId, profile.getName(), profile.getType(), profile.getPosition(),
+                    batter.getTeamCode(), now);
+        }
+
+        // 타격 기록만 있어도 포지션이 투수라면 투수로 등록한다.
+        PlayerType type = batter.getPosition() == PlayerPosition.P ? PlayerType.PITCHER : PlayerType.BATTER;
+
+        return toPlayer(playerId, batter.getName(), type, batter.getPosition(), batter.getTeamCode(), now);
     }
 
-    private PlayerAppearance toPitcherAppearance(long playerId, KboPitcherRecord record) {
-        return new PlayerAppearance(
-                playerId,
-                record.getName(),
-                PlayerType.PITCHER,
-                PlayerPosition.P,
-                record.getTeamCode()
-        );
-    }
-
-    private PlayerAppearance resolveDualRecordAppearance(int season, long playerId, String teamCode) {
-        // KBO에는 실제 이도류가 없으므로 타자/투수 기록이 동시에 잡힌 선수는 프로필 API의 주 포지션을 우선한다.
+    private KboPlayerProfile fetchPlayerProfile(int season, long playerId) {
         return playerProfileFetcher.fetch(season, playerId)
-                .map(profile -> toAppearance(profile, teamCode))
                 .orElseThrow(() -> {
                     log.warn("KBO dual record player profile is missing. season={}, playerId={}", season, playerId);
 
@@ -143,36 +135,19 @@ public class PlayerBuildSettlementService {
                 });
     }
 
-    private PlayerAppearance toAppearance(KboPlayerProfile profile, String teamCode) {
-        return new PlayerAppearance(
-                profile.getPlayerId(),
-                profile.getName(),
-                profile.getType(),
-                profile.getPosition(),
-                teamCode
-        );
-    }
-
-    private Player toPlayer(PlayerAppearance appearance, LocalDateTime now) {
+    private Player toPlayer(long playerId, String name, PlayerType type, PlayerPosition position,
+            String teamCode, LocalDateTime now) {
         return Player.builder()
-                .id(appearance.playerId())
-                .name(appearance.name())
-                .type(appearance.type())
-                .position(appearance.position())
-                .teamCode(appearance.teamCode())
+                .id(playerId)
+                .name(name)
+                .type(type)
+                .position(position)
+                .teamCode(teamCode)
                 .status(PlayerStatus.ACTIVE)
                 .teamUpdatedAt(now)
                 .createdAt(now)
                 .updatedAt(now)
                 .build();
-    }
-
-    private record PlayerAppearance(
-            long playerId,
-            String name,
-            PlayerType type,
-            PlayerPosition position,
-            String teamCode) {
     }
 
 }
