@@ -2,12 +2,12 @@ package com.kangworld.fantasybaseball.settlement.service;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -45,34 +45,33 @@ public class PlayerPointSettlementService {
     private final SettlementTransactionExecutor transactionExecutor;
 
     public void settle(LocalDate settlementDate, LocalDate gameDate) {
+        // KBO 일정과 경기 기록을 모두 확인한 뒤에 DB 트랜잭션을 시작한다.
         List<KboGameRecord> gameRecords = settlementGameRecordService.fetch(gameDate);
 
-        // 외부 KBO 응답을 확정한 뒤 포인트와 프로필 DB 변경만 하나의 트랜잭션으로 묶는다.
-        transactionExecutor.execute(() -> applyGameRecords(settlementDate, gameRecords));
+        // 같은 트랜잭션에서 배점과 전날 프로필을 읽고 정산일의 점수와 프로필을 함께 교체한다.
+        transactionExecutor.execute(() -> {
+            int dateId = DateIds.from(settlementDate);
+            int previousDateId = DateIds.from(settlementDate.minusDays(1));
+            LocalDateTime now = fantasyTime.getDateTime();
+
+            // 한 경기에서 같은 선수가 얻은 타격 점수와 투구 점수를 합친다.
+            List<PlayerDailyPoint> gamePoints = calculatePointsByGame(dateId, gameRecords, now);
+
+            // 프로필에는 더블헤더 두 경기의 점수를 더해 하루치로 반영한다.
+            Map<Long, Integer> dailyTotals = sumPointsByPlayer(gamePoints);
+
+            // 재실행해도 점수가 중복되지 않도록 정산일 전날의 누적값에서 시작한다.
+            List<PlayerProfile> previousProfiles = playerProfilePointDao.findByDateId(previousDateId);
+
+            // 무출전 선수의 기존 프로필을 유지하고 처음 출전한 선수의 프로필을 추가한다.
+            List<PlayerProfile> profiles = buildProfiles(dateId, previousProfiles, dailyTotals, now);
+
+            // 계산이 모두 끝나기 전에는 이전 정산 결과를 지우지 않는다.
+            replaceSettlement(dateId, gamePoints, profiles);
+        });
     }
 
-    private void applyGameRecords(LocalDate targetDate, List<KboGameRecord> gameRecords) {
-        // 하루치 record API 결과를 선수 일간 포인트와 프로필 누적값으로 반영한다.
-        int dateId = DateIds.from(targetDate);
-        LocalDateTime now = fantasyTime.getDateTime();
-
-        // 선수 코드를 모두 확인하고 점수를 계산한 뒤에만 기존 정산 내역을 지운다.
-        List<PlayerDailyPoint> dailyPoints = calculateDailyPoints(dateId, gameRecords, now);
-
-        // 재정산 때 이번 기록에 없는 선수의 점수도 남지 않도록 정산일 전체를 교체한다.
-        playerDailyPointDao.deleteByDateId(dateId);
-
-        // 프로필도 전날 누적값에서 다시 계산하므로 같은 날짜의 기존 값을 지운다.
-        playerProfilePointDao.deleteByDateId(dateId);
-
-        // 출전했지만 0점인 선수도 경기별 점수를 남긴다.
-        playerDailyPointDao.upsertAll(dailyPoints);
-
-        // 프로필에는 같은 날 출전한 모든 경기의 점수를 합산한다.
-        updateProfiles(targetDate, dailyPoints, now);
-    }
-
-    private List<PlayerDailyPoint> calculateDailyPoints(
+    private List<PlayerDailyPoint> calculatePointsByGame(
             int dateId,
             List<KboGameRecord> gameRecords,
             LocalDateTime now) {
@@ -86,29 +85,31 @@ public class PlayerPointSettlementService {
 
         // 투타 점수는 같은 경기와 선수끼리만 더해 더블헤더 두 경기의 점수를 구분한다.
         Map<DailyPointKey, Integer> pointByKey = gameRecords.stream()
-                .flatMap(gameRecord -> calculateGamePoints(gameRecord, batterRules, pitcherRules))
-                .collect(Collectors.groupingBy(
+                .flatMap(gameRecord -> calculateBattingAndPitchingPoints(gameRecord, batterRules, pitcherRules))
+                .collect(Collectors.toMap(
                         point -> new DailyPointKey(point.gameId(), point.playerId()),
-                        Collectors.summingInt(CalculatedPlayerPoint::point)
+                        CalculatedPlayerPoint::point,
+                        Integer::sum
                 ));
 
+        // 정산일이 같아도 경기가 다르면 별도 행으로 저장한다.
         return pointByKey.entrySet().stream()
-                .map(entry -> {
-                    DailyPointKey key = entry.getKey();
-
-                    return PlayerDailyPoint.builder()
-                            .dateId(dateId)
-                            .gameId(key.gameId())
-                            .playerId(key.playerId())
-                            .point(entry.getValue())
-                            .createdAt(now)
-                            .updatedAt(now)
-                            .build();
-                })
+                .map(entry -> toGamePoint(dateId, entry.getKey(), entry.getValue(), now))
                 .toList();
     }
 
-    private Stream<CalculatedPlayerPoint> calculateGamePoints(
+    private PlayerDailyPoint toGamePoint(int dateId, DailyPointKey key, int point, LocalDateTime now) {
+        return PlayerDailyPoint.builder()
+                .dateId(dateId)
+                .gameId(key.gameId())
+                .playerId(key.playerId())
+                .point(point)
+                .createdAt(now)
+                .updatedAt(now)
+                .build();
+    }
+
+    private Stream<CalculatedPlayerPoint> calculateBattingAndPitchingPoints(
             KboGameRecord gameRecord,
             List<PointRule> batterRules,
             List<PointRule> pitcherRules) {
@@ -123,53 +124,46 @@ public class PlayerPointSettlementService {
         return Stream.concat(batterPoints, pitcherPoints);
     }
 
-    private void updateProfiles(
-            LocalDate targetDate,
-            List<PlayerDailyPoint> dailyPoints,
-            LocalDateTime now) {
-        int dateId = DateIds.from(targetDate);
-        int previousDateId = DateIds.from(targetDate.minusDays(1));
+    private Map<Long, Integer> sumPointsByPlayer(List<PlayerDailyPoint> gamePoints) {
+        // 합계가 0점이어도 출전한 선수의 ID는 남긴다.
+        return gamePoints.stream()
+                .collect(Collectors.toMap(PlayerDailyPoint::getPlayerId, PlayerDailyPoint::getPoint, Integer::sum));
+    }
 
-        // 합계가 0점이어도 선수 ID가 있으면 출전한 날로 센다.
-        Map<Long, Integer> dailyPointByPlayerId = dailyPoints.stream()
-                .collect(Collectors.groupingBy(
-                        PlayerDailyPoint::getPlayerId,
-                        Collectors.summingInt(PlayerDailyPoint::getPoint)
-                ));
+    private List<PlayerProfile> buildProfiles(
+            int dateId, List<PlayerProfile> previousProfiles, Map<Long, Integer> dailyTotals, LocalDateTime now) {
+        List<PlayerProfile> profiles = new ArrayList<>();
+        Set<Long> newPlayerIds = new HashSet<>(dailyTotals.keySet());
 
-        // 경기일에 출전하지 않은 선수도 정산일 전날의 누적 점수와 비용을 유지한다.
-        Map<Long, PlayerProfile> previousProfileByPlayerId = playerProfilePointDao.findByDateId(previousDateId)
-                .stream()
-                .collect(Collectors.toMap(PlayerProfile::getPlayerId, Function.identity()));
+        // 전날 프로필이 있으면 출전 여부와 관계없이 비용과 누적 기록을 이어받는다.
+        for (PlayerProfile previous : previousProfiles) {
+            long playerId = previous.getPlayerId();
+            newPlayerIds.remove(playerId);
+            profiles.add(toProfile(dateId, playerId, previous, dailyTotals.get(playerId), now));
+        }
 
-        // 전날 프로필이 없는 선수도 출전 기록이 있으면 새 프로필을 만든다.
-        Set<Long> profileTargetPlayerIds = new HashSet<>(previousProfileByPlayerId.keySet());
-        profileTargetPlayerIds.addAll(dailyPointByPlayerId.keySet());
+        // 출전 선수 중 전날 프로필이 없던 선수만 초기 비용으로 등록한다.
+        for (long playerId : newPlayerIds)
+            profiles.add(toProfile(dateId, playerId, null, dailyTotals.get(playerId), now));
 
-        List<PlayerProfile> profiles = profileTargetPlayerIds.stream()
-                .sorted(Comparator.naturalOrder())
-                .map(playerId -> toProfile(
-                        dateId,
-                        playerId,
-                        previousProfileByPlayerId.get(playerId),
-                        dailyPointByPlayerId.containsKey(playerId),
-                        dailyPointByPlayerId.getOrDefault(playerId, 0),
-                        now))
-                .toList();
+        // 신규 선수까지 포함해 선수 ID 순으로 일괄 저장한다.
+        profiles.sort(Comparator.comparingLong(PlayerProfile::getPlayerId));
 
-        playerProfilePointDao.insertAll(profiles);
+        return profiles;
     }
 
     private PlayerProfile toProfile(
             int dateId,
             long playerId,
             PlayerProfile previous,
-            boolean appeared,
-            int dailyPoint,
+            Integer dailyPoint,
             LocalDateTime now) {
+        // 합계가 0점인 선수도 출전했다. 무출전일 때만 일일 점수가 없다.
+        boolean appeared = dailyPoint != null;
         int previousPoint = previous == null ? 0 : previous.getPoint();
-        int cumulativePoint = previousPoint + dailyPoint;
-        // 실제 계산 대상 등장 횟수를 평균 분모로 사용한다.
+        int cumulativePoint = appeared ? previousPoint + dailyPoint : previousPoint;
+
+        // 더블헤더에 두 번 나와도 출전 일수는 하루만 늘린다.
         int previousPointGameCount = previous == null ? 0 : previous.getPointGameCount();
         int pointGameCount = previousPointGameCount + (appeared ? 1 : 0);
 
@@ -183,6 +177,20 @@ public class PlayerPointSettlementService {
                 .createdAt(now)
                 .updatedAt(now)
                 .build();
+    }
+
+    private void replaceSettlement(int dateId, List<PlayerDailyPoint> gamePoints, List<PlayerProfile> profiles) {
+        // 재정산에서 빠진 경기의 점수도 남지 않도록 정산일 전체를 교체한다.
+        playerDailyPointDao.deleteByDateId(dateId);
+
+        // 기존 프로필은 같은 날짜와 선수 ID로 다시 등록하기 전에 지운다.
+        playerProfilePointDao.deleteByDateId(dateId);
+
+        // 경기별 점수는 출전한 선수가 0점을 받아도 저장한다.
+        playerDailyPointDao.upsertAll(gamePoints);
+
+        // 프로필 저장이 실패하면 앞서 교체한 점수도 함께 복구한다.
+        playerProfilePointDao.insertAll(profiles);
     }
 
     private record DailyPointKey(String gameId, long playerId) {

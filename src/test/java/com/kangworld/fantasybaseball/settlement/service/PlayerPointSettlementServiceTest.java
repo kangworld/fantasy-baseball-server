@@ -87,6 +87,37 @@ class PlayerPointSettlementServiceTest {
                 .containsExactly(tuple(100L, 17, 3, 5));
     }
 
+    /** 더블헤더는 경기별로 점수를 남기고 두 경기 합계가 0점이어도 출전 일수를 하루 늘린다. */
+    @Test
+    void 더블헤더의_투타_점수는_경기별로_합치고_출전은_하루만_센다() {
+        // given 100번은 두 경기 모두 투타로 출전했고 200번은 첫 경기에서 1안타, 두 번째 경기에서 2삼진을 기록했다.
+        profiles.insertAll(List.of(profile(20260511, 100L, 18, 2), profile(20260511, 200L, 30, 2)));
+        given(schedules.fetchFresh(GAME_DATE)).willReturn(List.of(
+                KboScheduleGame.builder().gameId("game-1").status(KboGameStatus.FINISHED).build(),
+                KboScheduleGame.builder().gameId("game-2").status(KboGameStatus.FINISHED).build()));
+        given(records.fetchFresh("game-1")).willReturn(KboGameRecord.builder()
+                .gameId("game-1").status(KboGameStatus.FINISHED).completeBoxScore(true)
+                .batterRecords(List.of(batter("100", 2), batter("200", 1)))
+                .pitcherRecords(List.of(pitcher("100", "1"))).build());
+        given(records.fetchFresh("game-2")).willReturn(KboGameRecord.builder()
+                .gameId("game-2").status(KboGameStatus.FINISHED).completeBoxScore(true)
+                .batterRecords(List.of(batter("100", 1), KboBatterRecord.builder().playerCode("200").ab(2).kk(2).build()))
+                .pitcherRecords(List.of(pitcher("100", "1"))).build());
+
+        // when 같은 날 열린 두 경기를 정산한다.
+        service.settle(SETTLEMENT_DATE, GAME_DATE);
+
+        // then 100번은 12점, 200번은 0점을 더하고 둘 다 누적 점수를 출전 일수 3일로 나눈다.
+        assertThat(dailyPoints.findGamePointsByPlayerIds(20260512, Set.of(100L, 200L)))
+                .containsExactlyInAnyOrder(
+                        new PlayerGamePoint(100L, "game-1", 7), new PlayerGamePoint(100L, "game-2", 5),
+                        new PlayerGamePoint(200L, "game-1", 2), new PlayerGamePoint(200L, "game-2", -2));
+        assertThat(profiles.findByDateId(20260512))
+                .extracting(PlayerProfile::getPlayerId, PlayerProfile::getPoint,
+                        PlayerProfile::getPointGameCount, PlayerProfile::getAvgPoint)
+                .containsExactlyInAnyOrder(tuple(100L, 30, 3, 10), tuple(200L, 30, 3, 10));
+    }
+
     /** 같은 경기에서도 장타 추가점은 타자에게, QS+와 자책점 감점은 투수에게만 반영한다. */
     @Test
     void settle은_2루타와_QS플러스를_선수별로_정산한다() {
