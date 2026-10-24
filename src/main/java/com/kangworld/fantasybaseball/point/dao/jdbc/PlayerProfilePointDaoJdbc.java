@@ -3,7 +3,9 @@ package com.kangworld.fantasybaseball.point.dao.jdbc;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import org.springframework.jdbc.core.RowMapper;
@@ -12,6 +14,8 @@ import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Repository;
 
 import com.kangworld.fantasybaseball.player.model.PlayerProfile;
+import com.kangworld.fantasybaseball.player.model.PlayerStatus;
+import com.kangworld.fantasybaseball.player.model.PlayerType;
 import com.kangworld.fantasybaseball.point.dao.PlayerProfilePointDao;
 
 import lombok.RequiredArgsConstructor;
@@ -63,6 +67,27 @@ public class PlayerProfilePointDaoJdbc implements PlayerProfilePointDao {
     }
 
     @Override
+    public Map<Long, PlayerType> findActivePlayerTypesByDateId(int dateId) {
+        String sql = """
+                select pp.player_id, p.player_type
+                from player_profile pp
+                join player p on p.player_id = pp.player_id
+                where pp.date_id = :dateId
+                  and p.status = :status
+                """;
+        MapSqlParameterSource parameters = new MapSqlParameterSource()
+                .addValue("dateId", dateId)
+                .addValue("status", PlayerStatus.ACTIVE.name());
+
+        Map<Long, PlayerType> types = new HashMap<>();
+        namedParameterJdbcTemplate.query(sql, parameters, rs -> {
+            types.put(rs.getLong("player_id"), PlayerType.valueOf(rs.getString("player_type")));
+        });
+
+        return types;
+    }
+
+    @Override
     public void insertAll(List<PlayerProfile> profiles) {
         if (profiles.isEmpty())
             return;
@@ -88,20 +113,22 @@ public class PlayerProfilePointDaoJdbc implements PlayerProfilePointDao {
     }
 
     @Override
-    public void updateCostAll(List<PlayerProfile> profiles) {
-        if (profiles.isEmpty())
+    public void updateCostAll(int dateId, Map<Long, Integer> costByPlayerId) {
+        if (costByPlayerId.isEmpty())
             return;
 
         String sql = """
                 update player_profile
-                set cost = :cost,
-                    updated_at = :updatedAt
+                set cost = :cost
                 where date_id = :dateId
                   and player_id = :playerId
                 """;
 
-        MapSqlParameterSource[] parameters = profiles.stream()
-                .map(this::toParameterSource)
+        MapSqlParameterSource[] parameters = costByPlayerId.entrySet().stream()
+                .map(entry -> new MapSqlParameterSource()
+                        .addValue("dateId", dateId)
+                        .addValue("playerId", entry.getKey())
+                        .addValue("cost", entry.getValue()))
                 .toArray(MapSqlParameterSource[]::new);
 
         namedParameterJdbcTemplate.batchUpdate(sql, parameters);
