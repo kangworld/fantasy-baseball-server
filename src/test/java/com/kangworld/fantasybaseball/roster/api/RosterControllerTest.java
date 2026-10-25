@@ -6,7 +6,6 @@ import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.not;
 import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.BDDMockito.given;
 import static org.mockito.Mockito.clearInvocations;
@@ -29,6 +28,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.IntStream;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -468,19 +468,20 @@ class RosterControllerTest {
     /** 내 선수 기록을 조회할 때는 제출한 명단의 선수 ID로 조회 범위를 한정한다. */
     @Test
     void rosters_me_playerRecords는_제출_로스터_선수들의_기록을_반환한다() throws Exception {
-        // given
-        insertRosterPlayers(defaultPlayerIds());
+        // given 오늘 명단을 제출하고 같은 날짜와 선수 14명으로 조회할 때만 경기 기록을 돌려준다.
+        List<Long> playerIds = defaultPlayerIds();
+        insertRosterPlayers(playerIds);
         String accessToken = jwtAccessTokenFactory.create(1L, "USER");
-        String requestBody = objectMapper.writeValueAsString(rosterRequest(defaultPlayerIds()));
+        String requestBody = objectMapper.writeValueAsString(rosterRequest(playerIds));
         mockMvc.perform(post("/api/rosters/me")
                 .cookie(accessTokenCookie(accessToken)).with(trustedOrigin())
                 .contentType(MediaType.APPLICATION_JSON)
-                .content(requestBody));
-        given(gameService.findTodayPlayerRecordsByPlayerIds(argThat(playerIds ->
-                playerIds.size() == 14 && playerIds.contains(101L) && playerIds.contains(114L))))
+                .content(requestBody))
+                .andExpect(status().isCreated());
+        given(gameService.findPlayerRecords(ROSTER_DATE, Set.copyOf(playerIds)))
                 .willReturn(List.of(buildPlayerRecord(101L)));
 
-        // when then
+        // when & then 경기에 출전한 선수 한 명만 응답에 담는다.
         mockMvc.perform(get("/api/rosters/me/player-records")
                         .cookie(accessTokenCookie(accessToken)).with(trustedOrigin()))
                 .andExpect(status().isOk())

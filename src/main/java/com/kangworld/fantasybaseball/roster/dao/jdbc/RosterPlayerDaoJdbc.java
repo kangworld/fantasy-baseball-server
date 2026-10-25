@@ -3,7 +3,9 @@ package com.kangworld.fantasybaseball.roster.dao.jdbc;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import org.springframework.jdbc.core.RowMapper;
@@ -83,6 +85,25 @@ public class RosterPlayerDaoJdbc implements RosterPlayerDao {
                 new MapSqlParameterSource("rosterIds", rosterIds),
                 ROSTER_PLAYER_ROW_MAPPER
         );
+    }
+
+    @Override
+    public Set<Long> findPlayerIdsByMemberIdAndDateId(long memberId, int dateId) {
+        String sql = """
+                select rp.player_id
+                from roster r
+                join roster_player rp on rp.roster_id = r.roster_id
+                where r.member_id = :memberId
+                  and r.date_id = :dateId
+                """;
+
+        return namedParameterJdbcTemplate.query(sql, Map.of("memberId", memberId, "dateId", dateId), rs -> {
+            Set<Long> playerIds = new HashSet<>();
+            while (rs.next())
+                playerIds.add(rs.getLong("player_id"));
+
+            return playerIds;
+        });
     }
 
     @Override

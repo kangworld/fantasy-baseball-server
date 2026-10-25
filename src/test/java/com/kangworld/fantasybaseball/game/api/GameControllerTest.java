@@ -3,6 +3,7 @@ package com.kangworld.fantasybaseball.game.api;
 import static com.kangworld.fantasybaseball.support.AuthTestCookies.accessTokenCookie;
 import static com.kangworld.fantasybaseball.support.AuthTestCookies.trustedOrigin;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.BDDMockito.given;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.verify;
@@ -276,7 +277,7 @@ class GameControllerTest {
         given(gameRecordFetchService.fetch("game-2")).willReturn(buildGameRecord("78548", "63492"));
 
         // when 로스터 화면에서 투수 한 명의 기록을 요청한다.
-        var records = gameService.findTodayPlayerRecordsByPlayerIds(Set.of(63492L));
+        var records = gameService.findPlayerRecords(TODAY, Set.of(63492L));
 
         // then 타자 기록은 제외한다.
         assertThat(records).extracting(PlayerRecordResponse::getPlayerId).containsExactly(63492L);
@@ -286,8 +287,20 @@ class GameControllerTest {
     @Test
     void 내_선수_조회는_빈_명단이면_일정과_기록을_요청하지_않는다() {
         // when & then 선수 ID를 하나도 넘기지 않으면 외부 조회 없이 빈 목록을 반환한다.
-        assertThat(gameService.findTodayPlayerRecordsByPlayerIds(Set.of())).isEmpty();
+        assertThat(gameService.findPlayerRecords(TODAY, Set.of())).isEmpty();
         verifyNoInteractions(scheduleFetchService, gameRecordFetchService);
+    }
+
+    /** 선수 코드를 읽지 못하면 명단에 있는 선수인지 판단할 수 없으므로 일부 기록만 반환하지 않는다. */
+    @Test
+    void 내_선수_조회는_잘못된_선수_코드가_있으면_실패한다() {
+        // given 명단에 있는 타자의 기록 뒤에 숫자가 아닌 투수 코드가 나온다.
+        given(scheduleFetchService.fetch(TODAY)).willReturn(List.of(buildScheduleGame("game-2", KboGameStatus.PLAYING)));
+        given(gameRecordFetchService.fetch("game-2")).willReturn(buildGameRecord("78548", "bad"));
+
+        // when & then 타자 한 명만 요청해도 투수 코드의 변환 오류를 숨기지 않는다.
+        assertThatThrownBy(() -> gameService.findPlayerRecords(TODAY, Set.of(78548L)))
+                .isExactlyInstanceOf(NumberFormatException.class);
     }
 
     /** 조회 DTO에서 선수 코드를 직접 읽다 실패하면 일부 선수만 응답하거나 정산 오류를 노출하지 않는다. */

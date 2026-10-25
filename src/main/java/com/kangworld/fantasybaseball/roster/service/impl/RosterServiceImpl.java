@@ -193,21 +193,17 @@ public class RosterServiceImpl implements RosterService {
     }
 
     @Override
-    @Transactional(readOnly = true)
     public List<PlayerRecordResponse> findMyPlayerRecords(long memberId) {
-        int dateId = DateIds.from(fantasyTime.now());
+        // 조회 도중 오전 3시가 지나도 명단과 경기 기록은 같은 날짜를 기준으로 삼는다.
+        LocalDate rosterDate = fantasyTime.now();
 
-        return rosterDao.findByMemberIdAndDateId(memberId, dateId)
-                .map(this::findRosterPlayerRecords)
-                .orElse(List.of());
-    }
+        // 해당 회원의 명단에 선수가 없으면 경기 일정을 조회하지 않는다.
+        Set<Long> playerIds = rosterPlayerDao.findPlayerIdsByMemberIdAndDateId(memberId, DateIds.from(rosterDate));
+        if (playerIds.isEmpty())
+            return List.of();
 
-    private List<PlayerRecordResponse> findRosterPlayerRecords(Roster roster) {
-        Set<Long> playerIds = rosterPlayerDao.findByRosterId(roster.getRosterId()).stream()
-                .map(RosterPlayer::getPlayerId)
-                .collect(Collectors.toSet());
-
-        return gameService.findTodayPlayerRecordsByPlayerIds(playerIds);
+        // 전체 경기 기록에서 이 회원이 편성한 선수의 기록만 골라낸다.
+        return gameService.findPlayerRecords(rosterDate, playerIds);
     }
 
     private void lockRosterUntilCompletion(long memberId) {

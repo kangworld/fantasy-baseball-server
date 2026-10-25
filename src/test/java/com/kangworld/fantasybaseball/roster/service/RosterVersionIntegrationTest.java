@@ -43,7 +43,14 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.transaction.support.TransactionTemplate;
 
 import com.kangworld.fantasybaseball.common.date.DateIds;
+import com.kangworld.fantasybaseball.external.kbo.model.KboBatterRecord;
+import com.kangworld.fantasybaseball.external.kbo.model.KboGameRecord;
+import com.kangworld.fantasybaseball.external.kbo.model.KboGameStatus;
+import com.kangworld.fantasybaseball.external.kbo.model.KboPitcherRecord;
+import com.kangworld.fantasybaseball.external.kbo.model.KboScheduleGame;
+import com.kangworld.fantasybaseball.external.kbo.service.KboGameRecordFetchService;
 import com.kangworld.fantasybaseball.external.kbo.service.KboScheduleFetchService;
+import com.kangworld.fantasybaseball.game.service.dto.PlayerRecordResponse;
 import com.kangworld.fantasybaseball.player.dao.PlayerDao;
 import com.kangworld.fantasybaseball.player.model.Player;
 import com.kangworld.fantasybaseball.player.model.PlayerPosition;
@@ -85,6 +92,7 @@ class RosterVersionIntegrationTest {
 
     @MockitoBean private Clock clock;
     @MockitoBean private KboScheduleFetchService schedules;
+    @MockitoBean private KboGameRecordFetchService gameRecords;
     @MockitoSpyBean private RedisLockManager lockManager;
     @MockitoSpyBean private RosterDao rosters;
     @MockitoSpyBean private RosterPlayerDao rosterPlayers;
@@ -360,6 +368,38 @@ class RosterVersionIntegrationTest {
         }).when(lockManager).release(argThat(lock -> key.equals(lock.getKey())));
 
         return snapshots;
+    }
+
+    /** 조회 중 오전 3시가 지나도 명단과 기록의 날짜가 같아야 한다. 외부 응답을 기다리는 동안 DB 트랜잭션은 열어 두지 않는다. */
+    @Test
+    void findMyPlayerRecords는_오전_3시_직전에_선택한_명단의_날짜로_기록을_조회한다() {
+        // given 전날 명단에는 8800번 투수와 8805번 타자가 있고 새날 명단은 아직 없다.
+        long memberId = 111;
+        rosterService.submit(memberId, new RosterSubmitRequest(lineup(8800)));
+        Instant cutoff = DATE.plusDays(1).atTime(3, 0).atZone(ZoneId.of("Asia/Seoul")).toInstant();
+        given(clock.instant()).willReturn(cutoff.minusNanos(1), cutoff);
+        given(schedules.fetch(DATE)).willAnswer(invocation -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            return List.of(KboScheduleGame.builder().gameId("game-1").status(KboGameStatus.FINISHED).build());
+        });
+        given(gameRecords.fetch("game-1")).willAnswer(invocation -> {
+            assertThat(TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            return KboGameRecord.builder().gameId("game-1")
+                    .batterRecords(List.of(KboBatterRecord.builder().playerCode("8805").build(),
+                            KboBatterRecord.builder().playerCode("9999").build()))
+                    .pitcherRecords(List.of(KboPitcherRecord.builder().playerCode("8800").build()))
+                    .build();
+        });
+
+        // when 첫 요청은 오전 3시 직전에 시작하고 시계를 다시 읽는 순간부터는 3시 정각이다.
+        var beforeCutoff = rosterService.findMyPlayerRecords(memberId);
+        var atCutoff = rosterService.findMyPlayerRecords(memberId);
+
+        // then 첫 요청에만 타자와 투수 순으로 기록을 돌려주고 명단에 없는 9999번은 제외한다.
+        assertThat(beforeCutoff).extracting(PlayerRecordResponse::getPlayerId).containsExactly(8805L, 8800L);
+        assertThat(atCutoff).isEmpty();
+        verify(schedules).fetch(DATE);
+        verify(gameRecords).fetch("game-1");
     }
 
     /** 등록 뒤 비활성화된 선수도 기존 명단에는 남지만, 교체한 뒤 다시 영입할 수 없다. */

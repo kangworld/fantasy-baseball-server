@@ -67,22 +67,23 @@ public class GameServiceImpl implements GameService {
 
     @Override
     public List<PlayerRecordResponse> findTodayPlayerRecords() {
-        return streamTodayPlayerRecords().toList();
+        return streamPlayerRecords(fantasyTime.now()).toList();
     }
 
     @Override
-    public List<PlayerRecordResponse> findTodayPlayerRecordsByPlayerIds(Set<Long> playerIds) {
+    public List<PlayerRecordResponse> findPlayerRecords(LocalDate date, Set<Long> playerIds) {
         if (playerIds.isEmpty())
             return List.of();
 
-        return streamTodayPlayerRecords()
+        // 경기별로 타자와 투수가 나온 순서를 유지하면서 명단에 있는 선수만 남긴다.
+        return streamPlayerRecords(date)
                 .filter(record -> playerIds.contains(record.getPlayerId()))
                 .toList();
     }
 
-    private Stream<PlayerRecordResponse> streamTodayPlayerRecords() {
+    private Stream<PlayerRecordResponse> streamPlayerRecords(LocalDate date) {
         // 화면에서는 캐시가 갱신되는 동안 직전 일정과 기록을 보여 줄 수 있다.
-        List<KboScheduleGame> schedule = scheduleFetchService.fetch(fantasyTime.now());
+        List<KboScheduleGame> schedule = scheduleFetchService.fetch(date);
 
         // 종료·서스펜디드 경기와 함께 진행 중인 경기의 선수 기록도 보여 준다.
         return schedule.stream()

@@ -21,6 +21,6 @@ public interface GameService {
 
     List<PlayerRecordResponse> findTodayPlayerRecords();
 
-    List<PlayerRecordResponse> findTodayPlayerRecordsByPlayerIds(Set<Long> playerIds);
+    List<PlayerRecordResponse> findPlayerRecords(LocalDate date, Set<Long> playerIds);
 
 }

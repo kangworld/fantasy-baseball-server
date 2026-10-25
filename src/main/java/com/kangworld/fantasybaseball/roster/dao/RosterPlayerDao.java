@@ -13,6 +13,8 @@ public interface RosterPlayerDao {
 
     List<RosterPlayer> findByRosterIds(Set<Long> rosterIds);
 
+    Set<Long> findPlayerIdsByMemberIdAndDateId(long memberId, int dateId);
+
     void deleteByRosterId(long rosterId);
 
 }
