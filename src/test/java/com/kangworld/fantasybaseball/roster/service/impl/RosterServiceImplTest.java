@@ -389,18 +389,26 @@ class RosterServiceImplTest {
         assertThat(saved.getPlayers()).extracting(RosterPlayerResponse::getPlayerId).contains(1L).doesNotContain(99L);
     }
 
-    /** 기존 선수의 경기가 시작되지 않았어도 이미 출전한 새 선수를 영입할 수 없다. */
-    @Test
-    void update는_새로_넣을_선수만_잠겨도_기존_명단과_버전을_유지한다() {
-        // given 기존 선수는 모두 LG 소속이고 교체할 투수만 경기가 시작된 SS 소속이다.
+    /** 새 선수의 경기만 시작해도 교체할 수 없다. 일정 응답을 기다리는 사이에 시작한 경기도 포함한다. */
+    @ParameterizedTest
+    @CsvSource({"PLAYING", "READY"})
+    void update는_새로_넣을_선수만_잠겨도_기존_명단과_버전을_유지한다(KboGameStatus status) {
+        // given 기존 선수는 모두 LG 소속이고 교체할 투수만 SS 소속이다.
         insertStandardLineup();
         var submitted = rosterService.submit(MEMBER_ID, new RosterSubmitRequest(lineup()));
         playerDao.upsertAll(List.of(player(99L, PITCHER, P, PlayerStatus.ACTIVE, "SS")));
         profileDao.insertAll(List.of(PlayerProfile.builder().dateId(DateIds.from(DATE)).playerId(99L)
                 .cost(3).createdAt(NOW).updatedAt(NOW).build()));
-        given(scheduleFetchService.fetchFresh(DATE)).willReturn(List.of(KboScheduleGame.builder()
-                .gameId("game-2").homeTeamCode("SS").awayTeamCode("KT")
-                .status(KboGameStatus.PLAYING).startAt(NOW).build()));
+
+        // 진행 중이면 예정 시각보다 일찍 잠근다. 준비 중인 경기는 응답을 받은 순간에 시작한다.
+        LocalDateTime responseAt = NOW.plusNanos(500_000_000);
+        LocalDateTime startAt = status == KboGameStatus.PLAYING ? NOW.plusMinutes(1) : responseAt;
+        given(scheduleFetchService.fetchFresh(DATE)).willAnswer(invocation -> {
+            given(clock.instant()).willReturn(responseAt.atZone(SEOUL).toInstant());
+            return List.of(KboScheduleGame.builder()
+                    .gameId("game-2").homeTeamCode("SS").awayTeamCode("KT")
+                    .status(status).startAt(startAt).build());
+        });
         List<RosterPlayerRequest> players = lineup();
         players.replaceAll(slot -> slot.getPlayerId() == 1L ? new RosterPlayerRequest(P, 1, 99L) : slot);
 
@@ -461,31 +469,37 @@ class RosterServiceImplTest {
     /** 일정을 기다리는 사이 경기가 시작되면 요청 시각이 빨라도 선수를 등록할 수 없다. */
     @Test
     void submit은_일정_응답이_경기_시작_정각에_도착하면_등록을_거절한다() {
+        // given 저장 시각과 달리 시작 여부는 초 미만까지 비교한다.
         insertStandardLineup();
-        LocalDateTime startAt = NOW.plusSeconds(1);
+        LocalDateTime startAt = NOW.plusNanos(500_000_000);
         var game = KboScheduleGame.builder().gameId("game-1").homeTeamCode("LG").awayTeamCode("KT")
                 .status(KboGameStatus.READY).startAt(startAt).build();
-        // 조회 전에는 시작까지 1초가 남았고 일정을 받는 순간 정각이 된다.
+
+        // 조회 전에는 시작까지 0.5초가 남았고 일정을 받는 순간 정각이 된다.
         given(scheduleFetchService.fetchFresh(DATE)).willAnswer(invocation -> {
             given(clock.instant()).willReturn(startAt.atZone(SEOUL).toInstant());
             return List.of(game);
         });
 
+        // when & then 요청 시각에는 열려 있던 자리도 응답 시각에 잠기면 저장하지 않는다.
         assertThatThrownBy(() -> rosterService.submit(MEMBER_ID, new RosterSubmitRequest(lineup())))
                 .isInstanceOf(RosterValidationException.class)
                 .hasMessage("이미 시작한 경기의 선수는 변경할 수 없습니다.");
         assertThat(rosterService.find(MEMBER_ID, DATE)).isNull();
     }
 
-    /** 준비 중이거나 취소된 경기는 시작 예정 시각 1초 전까지 선수를 편성할 수 있다. */
+    /** 준비 중이거나 취소된 경기라도 시작 예정 시각을 초 단위로 잘라 선수를 미리 잠그지 않는다. */
     @ParameterizedTest
     @CsvSource({"READY", "CANCELED"})
     void submit은_경기_시작_직전까지_허용한다(KboGameStatus status) {
+        // given 시작 시각까지 1나노초 남아 있다.
         insertStandardLineup();
-        givenSchedule(status, NOW.plusSeconds(1));
+        givenSchedule(status, NOW.plusNanos(1));
 
+        // when 해당 팀 선수들로 명단을 제출한다.
         var saved = rosterService.submit(MEMBER_ID, new RosterSubmitRequest(lineup()));
 
+        // then 같은 초에 시작하는 경기라도 아직 시작 시각 전이므로 모두 등록한다.
         assertThat(saved.getPlayers()).hasSize(14);
     }
 

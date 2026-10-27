@@ -24,7 +24,6 @@ import com.kangworld.fantasybaseball.roster.model.Roster;
 import com.kangworld.fantasybaseball.roster.model.RosterPlayer;
 import com.kangworld.fantasybaseball.roster.service.RosterService;
 import com.kangworld.fantasybaseball.roster.service.dto.RosterPlayerRequest;
-import com.kangworld.fantasybaseball.roster.service.dto.RosterPlayerResponse;
 import com.kangworld.fantasybaseball.roster.service.dto.RosterResponse;
 import com.kangworld.fantasybaseball.roster.service.dto.RosterSubmitRequest;
 import com.kangworld.rediscore.lock.RedisLock;
@@ -55,6 +54,7 @@ import java.util.stream.Stream;
 public class RosterServiceImpl implements RosterService {
 
     private static final long LOCK_LEASE_SECONDS = 3L;
+    private static final long INITIAL_VERSION = 0L;
 
     private final RosterDao rosterDao;
     private final RosterPlayerDao rosterPlayerDao;
@@ -70,9 +70,10 @@ public class RosterServiceImpl implements RosterService {
         // 같은 회원이 명단을 동시에 제출하지 못하도록 등록 여부를 조회하기 전에 잠근다.
         lockRosterUntilCompletion(memberId);
 
-        LocalDate rosterDate = fantasyTime.now();
+        // DB가 등록 시각을 오전 3시로 반올림하지 않도록 초 미만을 버린다.
+        LocalDateTime submittedAt = fantasyTime.getDateTime().withNano(0);
+        LocalDate rosterDate = fantasyTime.dateAt(submittedAt);
         int dateId = DateIds.from(rosterDate);
-        LocalDateTime now = fantasyTime.getDateTime();
 
         List<RosterPlayerRequest> players = request.getPlayers();
 
@@ -92,30 +93,17 @@ public class RosterServiceImpl implements RosterService {
         // 첫 등록에는 이미 경기가 시작된 팀의 선수를 넣을 수 없다.
         validateNoStartedPlayers(rosterDate, summaries);
 
-        // 명단과 각 선수의 등록 시각은 같은 요청 시각으로 기록한다.
-        Roster roster = Roster.builder()
-                .memberId(memberId)
-                .dateId(dateId)
-                .createdAt(now)
-                .updatedAt(now)
-                .build();
+        // 같은 회원의 당일 명단을 다른 요청이 먼저 등록했다면 여기서 거절한다.
+        long rosterId = insertRoster(memberId, dateId, submittedAt);
 
-        // 명단을 먼저 저장해야 각 배치에 같은 로스터 ID를 부여할 수 있다.
-        long rosterId;
-        try {
-            rosterId = rosterDao.insert(roster);
-        } catch (DuplicateKeyException exception) {
-            // 잠금 만료 후 다른 요청이 같은 회원의 당일 명단을 먼저 저장한 경우다.
-            throw new RosterAlreadyExistsException();
-        }
-
-        // 요청 순서와 관계없이 각 선수의 포지션과 순번에 맞춰 배치한다.
-        List<RosterPlayer> rosterPlayers = toRosterPlayers(rosterId, players, now);
+        // 모든 선수에게 방금 등록한 명단의 ID와 등록 시각을 부여한다.
+        List<RosterPlayer> rosterPlayers = toRosterPlayers(rosterId, players, submittedAt);
 
         // 선수 배치 저장이 실패하면 명단 등록도 함께 취소한다.
         rosterPlayerDao.insertAll(rosterPlayers);
 
-        return toResponse(rosterId, roster.getVersion(), rosterDate, rosterPlayers, playersById);
+        // 처음 제출한 명단은 버전 0부터 시작한다.
+        return RosterResponse.from(rosterId, INITIAL_VERSION, rosterDate, rosterPlayers, playersById);
     }
 
     @Override
@@ -124,9 +112,10 @@ public class RosterServiceImpl implements RosterService {
         // 같은 회원의 다른 요청이 잠금을 보유 중이면 버전을 읽기 전에 거절한다.
         lockRosterUntilCompletion(memberId);
 
-        LocalDate rosterDate = fantasyTime.now();
+        // 수정 시각도 초 미만을 버려 DB에 저장할 시각과 경기일의 기준을 맞춘다.
+        LocalDateTime updatedAt = fantasyTime.getDateTime().withNano(0);
+        LocalDate rosterDate = fantasyTime.dateAt(updatedAt);
         int dateId = DateIds.from(rosterDate);
-        LocalDateTime now = fantasyTime.getDateTime();
 
         List<RosterPlayerRequest> players = request.getPlayers();
 
@@ -137,9 +126,9 @@ public class RosterServiceImpl implements RosterService {
         Roster roster = rosterDao.findByMemberIdAndDateId(memberId, dateId)
                 .orElseThrow(RosterNotFoundException::new);
 
-        // 구버전 클라이언트가 버전을 생략하면 방금 읽은 버전을 기준으로 삼는다.
-        long expectedVersion = request.getVersion() == null ? roster.getVersion() : request.getVersion();
-        if (expectedVersion != roster.getVersion())
+        // 버전을 생략한 요청은 방금 읽은 명단을 기준으로 수정한다.
+        Long requestedVersion = request.getVersion();
+        if (requestedVersion != null && requestedVersion != roster.getVersion())
             throw new RosterVersionConflictException();
 
         // 교체로 빠지는 선수까지 확인하려면 수정 전 명단이 필요하다.
@@ -158,19 +147,13 @@ public class RosterServiceImpl implements RosterService {
         validateStartedPlayerChange(rosterDate, savedSummaries, summaries);
 
         // 명단 전체를 교체하므로 기존 선수도 요청에 적힌 자리에 배치한다.
-        List<RosterPlayer> rosterPlayers = toRosterPlayers(roster.getRosterId(), players, now);
+        List<RosterPlayer> rosterPlayers = toRosterPlayers(roster.getRosterId(), players, updatedAt);
 
-        // 일정 조회 중 Redis 잠금이 만료돼도 같은 버전으로는 한 번만 교체한다.
-        if (!rosterDao.advanceVersion(roster.getRosterId(), expectedVersion, now))
-            throw new RosterVersionConflictException();
+        // 일정 조회 중 다른 요청이 명단을 바꿨다면 기존 배치를 건드리지 않는다.
+        long newVersion = replaceRosterPlayers(roster, rosterPlayers, updatedAt);
 
-        // 한 자리에 두 선수를 저장할 수 없으므로 기존 배치를 먼저 지운다.
-        rosterPlayerDao.deleteByRosterId(roster.getRosterId());
-
-        // 새 배치를 저장하지 못하면 이전 배치와 버전이 함께 복구된다.
-        rosterPlayerDao.insertAll(rosterPlayers);
-
-        return toResponse(roster.getRosterId(), expectedVersion + 1, rosterDate, rosterPlayers, playersById);
+        // 다음 수정에 쓸 버전과 교체한 선수들을 함께 돌려준다.
+        return RosterResponse.from(roster.getRosterId(), newVersion, rosterDate, rosterPlayers, playersById);
     }
 
     @Override
@@ -189,7 +172,8 @@ public class RosterServiceImpl implements RosterService {
         // 비활성화된 선수도 해당 경기일의 프로필로 보여 준다.
         List<PlayerSummary> summaries = loadSavedPlayerSummaries(dateId, players);
 
-        return toResponse(roster.getRosterId(), roster.getVersion(), date, players, indexByPlayerId(summaries));
+        // 저장한 배치마다 선수 ID로 해당 경기일의 프로필을 찾는다.
+        return RosterResponse.from(roster.getRosterId(), roster.getVersion(), date, players, indexByPlayerId(summaries));
     }
 
     @Override
@@ -410,6 +394,37 @@ public class RosterServiceImpl implements RosterService {
                 .collect(Collectors.toSet());
     }
 
+    private long insertRoster(long memberId, int dateId, LocalDateTime submittedAt) {
+        // 첫 등록에서는 생성 시각과 수정 시각이 같다.
+        Roster roster = Roster.builder()
+                .memberId(memberId)
+                .dateId(dateId)
+                .createdAt(submittedAt)
+                .updatedAt(submittedAt)
+                .build();
+
+        // 선수 배치에서 생긴 중복 오류와 구분하려고 명단을 등록할 때만 예외를 변환한다.
+        try {
+            return rosterDao.insert(roster);
+        } catch (DuplicateKeyException exception) {
+            throw new RosterAlreadyExistsException();
+        }
+    }
+
+    private long replaceRosterPlayers(Roster roster, List<RosterPlayer> players, LocalDateTime updatedAt) {
+        // Redis 잠금이 만료돼도 같은 버전으로는 한 번만 교체할 수 있다.
+        if (!rosterDao.advanceVersion(roster.getRosterId(), roster.getVersion(), updatedAt))
+            throw new RosterVersionConflictException();
+
+        // 한 자리에 두 선수를 저장할 수 없으므로 기존 배치를 먼저 지운다.
+        rosterPlayerDao.deleteByRosterId(roster.getRosterId());
+
+        // 새 배치를 저장하지 못하면 이전 배치와 버전이 함께 복구된다.
+        rosterPlayerDao.insertAll(players);
+
+        return roster.getVersion() + 1;
+    }
+
     private List<RosterPlayer> toRosterPlayers(
             long rosterId,
             List<RosterPlayerRequest> players,
@@ -425,40 +440,6 @@ public class RosterServiceImpl implements RosterService {
                         .updatedAt(now)
                         .build())
                 .toList();
-    }
-
-    private RosterResponse toResponse(
-            long rosterId,
-            long version,
-            LocalDate date,
-            List<RosterPlayer> players,
-            Map<Long, PlayerSummary> playerSummaryById) {
-        List<RosterPlayerResponse> playerResponses = players.stream()
-                .sorted(RosterConstants.PLAYER_ORDER)
-                .map(player -> toPlayerResponse(player, playerSummaryById.get(player.getPlayerId())))
-                .toList();
-
-        return RosterResponse.builder()
-                .rosterId(rosterId)
-                .version(version)
-                .date(date)
-                .players(playerResponses)
-                .build();
-    }
-
-    private RosterPlayerResponse toPlayerResponse(RosterPlayer player, PlayerSummary summary) {
-        return RosterPlayerResponse.builder()
-                .rosterPosition(player.getRosterPosition())
-                .positionOrder(player.getPositionOrder())
-                .playerId(summary.getId())
-                .playerName(summary.getName())
-                .playerType(summary.getType())
-                .positionCode(summary.getPosition())
-                .cost(summary.getCost())
-                .point(summary.getPoint())
-                .avgPoint(summary.getAvgPoint())
-                .imgPath(summary.getImgPath())
-                .build();
     }
 
 }

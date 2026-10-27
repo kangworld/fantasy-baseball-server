@@ -19,8 +19,11 @@ public class FantasyTime {
     private final Clock clock;
 
     public LocalDate now() {
-        LocalDateTime dateTime = getDateTime();
-        // 정산 완료 전에는 사용자 화면과 제출 기준이 전날에 머물러야 한다.
+        return dateAt(getDateTime());
+    }
+
+    public LocalDate dateAt(LocalDateTime dateTime) {
+        // 오전 3시 전에는 화면과 명단 제출 모두 전날을 기준으로 삼는다.
         if (dateTime.toLocalTime().isBefore(DAY_CUTOFF_TIME))
             return dateTime.toLocalDate().minusDays(1);
 
