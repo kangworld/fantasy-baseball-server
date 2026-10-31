@@ -200,6 +200,24 @@ class PlayerBuildSettlementServiceTest {
                         tuple(300L, "새 선수", PlayerType.BATTER, PlayerPosition.SS));
     }
 
+    /** 중복된 일정에서 얻은 선수 정보로 프로필을 조회하거나 기존 선수 정보를 바꾸지 않는다. */
+    @Test
+    void settle은_경기_ID가_중복되면_선수_등록을_시작하지_않는다() {
+        // given 타격과 투구를 모두 한 선수가 있어 정상 일정이라면 프로필이 필요하다.
+        given(schedules.fetchFresh(GAME_DATE)).willReturn(List.of(
+                KboScheduleGame.builder().gameId("game-2").status(KboGameStatus.FINISHED).build(),
+                KboScheduleGame.builder().gameId("game-2").status(KboGameStatus.FINISHED).build()));
+        givenRecord(batter("100", "타자"), pitcher("100", "투수"));
+
+        // when 중복된 경기 ID를 확인한 시점에 등록을 중단한다.
+        assertThatThrownBy(() -> service.settle(GAME_DATE)).isInstanceOf(IllegalStateException.class)
+                .hasMessage("정산 대상 경기 ID가 중복되었습니다. gameId=game-2");
+
+        // then 두 번째 경기 기록과 선수 프로필을 조회하지 않고 저장 트랜잭션도 시작하지 않는다.
+        verify(records).fetchFresh("game-2");
+        verifyNoInteractions(playerProfileFetcher, transactions, players);
+    }
+
     /** 둘째 경기의 신규 겸업 선수에게 필요한 프로필이 없으면 첫 경기 선수도 저장하지 않는다. */
     @Test
     void settle은_필수_프로필이_없으면_저장_트랜잭션을_시작하지_않는다() {

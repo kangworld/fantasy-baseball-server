@@ -22,7 +22,6 @@ import com.kangworld.fantasybaseball.player.model.Player;
 import com.kangworld.fantasybaseball.player.model.PlayerPosition;
 import com.kangworld.fantasybaseball.player.model.PlayerStatus;
 import com.kangworld.fantasybaseball.player.model.PlayerType;
-import com.kangworld.fantasybaseball.point.service.PlayerGameRecordMapper;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -62,7 +61,7 @@ public class PlayerBuildSettlementService {
             // 같은 경기에서 투구도 했는지 확인하려면 투수 코드까지 먼저 읽어야 한다.
             Map<Long, KboPitcherRecord> pitchers = firstPitcherRecords(game.getPitcherRecords());
 
-            for (var entry : batters.entrySet()) {
+            for (Map.Entry<Long, KboBatterRecord> entry : batters.entrySet()) {
                 long playerId = entry.getKey();
 
                 // 더블헤더에서도 처음 출전한 경기의 등록 정보를 유지한다.
@@ -76,7 +75,7 @@ public class PlayerBuildSettlementService {
             }
 
             // 앞 경기에 나왔거나 이번 경기에서 타격도 한 선수는 이미 등록 대상에 포함됐다.
-            for (var entry : pitchers.entrySet()) {
+            for (Map.Entry<Long, KboPitcherRecord> entry : pitchers.entrySet()) {
                 long playerId = entry.getKey();
                 if (!appearedIds.add(playerId))
                     continue;

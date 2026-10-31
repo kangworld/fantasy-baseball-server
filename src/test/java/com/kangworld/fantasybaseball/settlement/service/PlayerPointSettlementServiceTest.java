@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.tuple;
 import static org.mockito.BDDMockito.given;
+import static org.mockito.Mockito.verify;
 
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -65,6 +66,26 @@ class PlayerPointSettlementServiceTest {
         // when & then 재정산을 중단하고 기존 결과를 그대로 둔다.
         assertThatThrownBy(() -> service.settle(SETTLEMENT_DATE, GAME_DATE))
                 .isInstanceOf(IllegalStateException.class).hasMessage("기록 누락");
+        assertPreviousSettlementUnchanged();
+    }
+
+    /** 이미 정산한 날짜에 중복된 일정이 들어와도 기존 경기 점수와 누적 프로필을 덮어쓰지 않는다. */
+    @Test
+    void settle은_같은_경기가_두_번_있으면_기존_점수와_프로필을_유지한다() {
+        // given 100번 선수의 기존 점수는 9점이고 이번 기록에는 2안타가 있다.
+        insertPreviousSettlement();
+        given(schedules.fetchFresh(GAME_DATE)).willReturn(List.of(
+                KboScheduleGame.builder().gameId("game-2").status(KboGameStatus.FINISHED).build(),
+                KboScheduleGame.builder().gameId("game-2").status(KboGameStatus.FINISHED).build()));
+        givenRecord(batter("100", 2), pitcher("200", "1"));
+
+        // when 같은 경기의 점수를 두 번 반영하기 전에 중단한다.
+        assertThatThrownBy(() -> service.settle(SETTLEMENT_DATE, GAME_DATE))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("정산 대상 경기 ID가 중복되었습니다. gameId=game-2");
+
+        // then 기록은 한 번만 읽고 이전 결과를 그대로 둔다.
+        verify(records).fetchFresh("game-2");
         assertPreviousSettlementUnchanged();
     }
 

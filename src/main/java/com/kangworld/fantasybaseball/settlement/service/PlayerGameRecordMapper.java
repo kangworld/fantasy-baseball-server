@@ -1,4 +1,4 @@
-package com.kangworld.fantasybaseball.point.service;
+package com.kangworld.fantasybaseball.settlement.service;
 
 import java.util.List;
 
@@ -15,10 +15,10 @@ import lombok.extern.slf4j.Slf4j;
 
 @Slf4j
 @Component
-public class PlayerGameRecordMapper {
+class PlayerGameRecordMapper {
 
     /** 선수 등록과 점수 정산에서 식별할 수 없는 선수를 만나면 저장 전에 정산을 중단한다. */
-    public long parsePlayerId(String playerCode, String playerName) {
+    long parsePlayerId(String playerCode, String playerName) {
         if (playerCode == null || playerCode.isBlank()) {
             log.warn("KBO record player code is empty. playerName={}", playerName);
             throw new IllegalStateException("KBO 선수 ID가 비어 있습니다.");
@@ -32,15 +32,13 @@ public class PlayerGameRecordMapper {
         }
     }
 
-    public List<BatterGameRecord> toBatterRecords(KboGameRecord gameRecord) {
-        // 외부 KBO 타자 DTO를 포인트 계산 전용 내부 모델로 변환
+    List<BatterGameRecord> toBatterRecords(KboGameRecord gameRecord) {
         return gameRecord.getBatterRecords().stream()
                 .map(record -> toBatterRecord(gameRecord, record))
                 .toList();
     }
 
-    public List<PitcherGameRecord> toPitcherRecords(KboGameRecord gameRecord) {
-        // 외부 KBO 투수 DTO를 포인트 계산 전용 내부 모델로 변환
+    List<PitcherGameRecord> toPitcherRecords(KboGameRecord gameRecord) {
         return gameRecord.getPitcherRecords().stream()
                 .map(record -> toPitcherRecord(gameRecord, record))
                 .toList();
@@ -61,7 +59,7 @@ public class PlayerGameRecordMapper {
                 .hr(record.getHr())
                 .sb(record.getSb())
                 .paResults(record.getPaResults())
-                // etcRecords 매핑
+                // 도루자와 주루사는 경기의 기타 기록에서 집계한다.
                 .cs(countEtcRecord(gameRecord.getEtcRecords(), KboEtcRecordType.CS, record.getName()))
                 .runnerOut(countEtcRecord(gameRecord.getEtcRecords(), KboEtcRecordType.RUNNER_OUT, record.getName()))
                 .build();
@@ -82,43 +80,42 @@ public class PlayerGameRecordMapper {
                 .hr(record.getHr())
                 .bf(record.getBf())
                 .wls(record.getWls())
-                // etcRecords 매핑
+                // 폭투와 보크는 경기의 기타 기록에서 집계한다.
                 .wildPitch(countEtcRecord(gameRecord.getEtcRecords(), KboEtcRecordType.WILD_PITCH, record.getName()))
                 .balk(countEtcRecord(gameRecord.getEtcRecords(), KboEtcRecordType.BALK, record.getName()))
                 .build();
     }
 
     private int countEtcRecord(List<KboEtcRecord> etcRecords, KboEtcRecordType recordType, String playerName) {
-        // etcRecords는 이름 기반 매핑만 가능
+        // 기타 기록에는 선수 코드가 없어 이름으로 횟수를 센다.
         if (etcRecords == null || playerName == null || playerName.isBlank())
             return 0;
 
         return etcRecords.stream()
                 .filter(record -> recordType.matches(record.getHow()))
-                .mapToInt(record -> countOccurrences(record.getResult(), playerName))
+                .mapToInt(record -> countPlayerMentions(record.getResult(), playerName))
                 .sum();
     }
 
-    private int countOccurrences(String source, String target) {
-        // 등장 횟수만큼 계산
-        if (source == null || source.isBlank())
+    private int countPlayerMentions(String result, String playerName) {
+        if (result == null || result.isBlank())
             return 0;
 
         int count = 0;
         int fromIndex = 0;
-        while (fromIndex < source.length()) {
-            int foundIndex = source.indexOf(target, fromIndex);
+        while (fromIndex < result.length()) {
+            int foundIndex = result.indexOf(playerName, fromIndex);
             if (foundIndex < 0)
                 return count;
 
             count++;
-            fromIndex = foundIndex + target.length();
+            fromIndex = foundIndex + playerName.length();
         }
 
         return count;
     }
 
-    // KBO how 문자열 매핑
+    // KBO 응답의 how 필드로 기타 기록의 종류를 구분한다.
     private enum KboEtcRecordType {
         CS("도루자"),
         RUNNER_OUT("주루사"),

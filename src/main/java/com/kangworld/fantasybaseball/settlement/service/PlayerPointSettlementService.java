@@ -24,7 +24,6 @@ import com.kangworld.fantasybaseball.point.dao.PointRuleDao;
 import com.kangworld.fantasybaseball.point.model.CalculatedPlayerPoint;
 import com.kangworld.fantasybaseball.point.model.PlayerDailyPoint;
 import com.kangworld.fantasybaseball.point.model.PointRule;
-import com.kangworld.fantasybaseball.point.service.PlayerGameRecordMapper;
 import com.kangworld.fantasybaseball.point.service.PointCalculator;
 
 import lombok.RequiredArgsConstructor;

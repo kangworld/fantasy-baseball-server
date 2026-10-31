@@ -1,11 +1,11 @@
 package com.kangworld.fantasybaseball.external.kbo.fetcher.api;
 
-import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.function.BiFunction;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Component;
@@ -44,7 +44,7 @@ public class KboGameRecordApiFetcher implements KboGameRecordFetcher {
 
     @Override
     public KboGameRecord fetch(String gameId) {
-        // 경기별 상세 박스스코어 조회
+        // 경기 ID로 양 팀의 타격·투구 기록을 함께 조회한다.
         GameRecordResponse response = kboRestClient.get()
                 .uri("/schedule/games/{gameId}/record", gameId)
                 .retrieve()
@@ -69,22 +69,21 @@ public class KboGameRecordApiFetcher implements KboGameRecordFetcher {
         if (recordData.pitchersBoxscore == null)
             log.warn("KBO pitcher boxscore is empty. gameId={}", gameId);
 
-        // 홈/원정 병합 전에 팀 코드를 붙여야 신규 선수 프로필 생성 시 team_code를 보존할 수 있다.
-        List<KboBatterRecord> batters = new ArrayList<>();
-        batters.addAll(toBatterRecords(recordData.battersBoxscore == null ? List.of() : recordData.battersBoxscore.away, recordData.gameInfo.aCode));
-        batters.addAll(toBatterRecords(recordData.battersBoxscore == null ? List.of() : recordData.battersBoxscore.home, recordData.gameInfo.hCode));
+        // 타자의 소속 팀과 수비 위치는 신규 선수 등록에 쓰인다.
+        List<KboBatterRecord> batters = toPlayerRecords(
+                recordData.battersBoxscore, recordData.gameInfo, this::toBatterRecord);
 
-        List<KboPitcherRecord> pitchers = new ArrayList<>();
-        pitchers.addAll(toPitcherRecords(recordData.pitchersBoxscore == null ? List.of() : recordData.pitchersBoxscore.away, recordData.gameInfo.aCode));
-        pitchers.addAll(toPitcherRecords(recordData.pitchersBoxscore == null ? List.of() : recordData.pitchersBoxscore.home, recordData.gameInfo.hCode));
+        // 타격과 투구를 모두 한 선수도 투구 기록을 따로 남긴다.
+        List<KboPitcherRecord> pitchers = toPlayerRecords(
+                recordData.pitchersBoxscore, recordData.gameInfo, this::toPitcherRecord);
 
+        // 응답의 gameInfo에는 경기 ID가 없어 요청할 때 쓴 ID를 보존한다.
         return KboGameRecord.builder()
-                // record API의 gameInfo에는 gameId가 내려오지 않아 요청에 사용한 gameId를 그대로 보존한다.
                 .gameId(gameId)
                 .status(gameStatusMapper.map(recordData.gameInfo.statusCode, false, false))
                 .completeBoxScore(hasBoxScoreForBothTeams(recordData))
-                .batterRecords(List.copyOf(batters))
-                .pitcherRecords(List.copyOf(pitchers))
+                .batterRecords(batters)
+                .pitcherRecords(pitchers)
                 .etcRecords(toEtcRecords(recordData.etcRecords))
                 .build();
     }
@@ -96,13 +95,21 @@ public class KboGameRecordApiFetcher implements KboGameRecordFetcher {
                 && recordData.pitchersBoxscore.away != null && recordData.pitchersBoxscore.home != null;
     }
 
-    private List<KboBatterRecord> toBatterRecords(List<BatterRecordResponse> records, String teamCode) {
-        if (records == null)
+    private <T, R> List<R> toPlayerRecords(
+            BoxScoreResponse<T> boxScore, GameInfoResponse gameInfo, BiFunction<T, String, R> toRecord) {
+        if (boxScore == null)
             return List.of();
 
-        return records.stream()
-                .map(record -> toBatterRecord(record, teamCode))
-                .toList();
+        // 원정팀의 기록이 없어도 홈팀 기록을 화면에 보여 줄 수 있다.
+        Stream<R> away = Stream.ofNullable(boxScore.away).flatMap(List::stream)
+                .map(record -> toRecord.apply(record, gameInfo.aCode));
+
+        // 두 팀의 기록을 합치기 전에 홈팀 선수에게 홈팀 코드를 붙인다.
+        Stream<R> home = Stream.ofNullable(boxScore.home).flatMap(List::stream)
+                .map(record -> toRecord.apply(record, gameInfo.hCode));
+
+        // 화면과 정산 모두 원정팀 기록을 홈팀 기록보다 먼저 읽는다.
+        return Stream.concat(away, home).toList();
     }
 
     private KboBatterRecord toBatterRecord(BatterRecordResponse batter, String teamCode) {
@@ -147,15 +154,6 @@ public class KboGameRecordApiFetcher implements KboGameRecordFetcher {
         };
     }
 
-    private List<KboPitcherRecord> toPitcherRecords(List<PitcherRecordResponse> records, String teamCode) {
-        if (records == null)
-            return List.of();
-
-        return records.stream()
-                .map(record -> toPitcherRecord(record, teamCode))
-                .toList();
-    }
-
     private KboPitcherRecord toPitcherRecord(PitcherRecordResponse pitcher, String teamCode) {
         return KboPitcherRecord.builder()
                 .playerCode(pitcher.playerCode)
@@ -176,7 +174,7 @@ public class KboGameRecordApiFetcher implements KboGameRecordFetcher {
     }
 
     private List<KboEtcRecord> toEtcRecords(List<EtcRecordResponse> records) {
-        // 박스스코어 명시 필드가 없는 이벤트 보조 원천
+        // 도루자나 폭투처럼 선수별 박스스코어에 없는 기록도 정산에 쓴다.
         if (records == null)
             return List.of();
 
@@ -205,8 +203,8 @@ public class KboGameRecordApiFetcher implements KboGameRecordFetcher {
     private static class RecordDataResponse {
         private GameInfoResponse gameInfo;
         private List<EtcRecordResponse> etcRecords;
-        private BattersBoxScoreResponse battersBoxscore;
-        private PitchersBoxScoreResponse pitchersBoxscore;
+        private BoxScoreResponse<BatterRecordResponse> battersBoxscore;
+        private BoxScoreResponse<PitcherRecordResponse> pitchersBoxscore;
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
@@ -221,9 +219,9 @@ public class KboGameRecordApiFetcher implements KboGameRecordFetcher {
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     @Getter
-    private static class BattersBoxScoreResponse {
-        private List<BatterRecordResponse> away;
-        private List<BatterRecordResponse> home;
+    private static class BoxScoreResponse<T> {
+        private List<T> away;
+        private List<T> home;
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
@@ -244,7 +242,7 @@ public class KboGameRecordApiFetcher implements KboGameRecordFetcher {
 
         @JsonAnySetter
         public void setDynamicField(String fieldName, Object value) {
-            // 동적 inn 필드로 타석 순서 유지
+            // inn2가 inn10보다 앞서도록 이닝 번호를 숫자로 저장한다.
             if (!INNING_RESULT_FIELD_PATTERN.matcher(fieldName).matches() || value == null)
                 return;
 
@@ -256,18 +254,8 @@ public class KboGameRecordApiFetcher implements KboGameRecordFetcher {
         }
 
         private List<String> paResults() {
-            return inningResultByNumber.entrySet().stream()
-                    .sorted(Comparator.comparingInt(Map.Entry::getKey))
-                    .map(Map.Entry::getValue)
-                    .toList();
+            return List.copyOf(inningResultByNumber.values());
         }
-    }
-
-    @JsonIgnoreProperties(ignoreUnknown = true)
-    @Getter
-    private static class PitchersBoxScoreResponse {
-        private List<PitcherRecordResponse> away;
-        private List<PitcherRecordResponse> home;
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)

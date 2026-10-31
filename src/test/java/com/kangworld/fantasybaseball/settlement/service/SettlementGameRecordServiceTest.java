@@ -7,6 +7,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 
 import java.time.Duration;
 import java.time.LocalDate;
@@ -106,6 +107,79 @@ class SettlementGameRecordServiceTest {
         verify(records, never()).fetch("canceled");
     }
 
+    /** 취소 일정이 같은 ID의 확정 경기 앞뒤에 있어도 확정 경기만 한 번 정산한다. */
+    @Test
+    void fetch는_취소_일정을_경기_ID_중복_검사에서_제외한다() {
+        // given 취소된 두 일정과 종료된 한 일정에 같은 ID가 들어왔다.
+        given(schedules.fetch(GAME_DATE, GAME_DATE)).willReturn(List.of(
+                game(KboGameStatus.CANCELED), game(KboGameStatus.FINISHED), game(KboGameStatus.CANCELED)));
+        var finished = record(KboGameStatus.FINISHED, true);
+        given(records.fetch("game-1")).willReturn(finished);
+
+        // when 종료 일정의 기록을 조회한다.
+        var result = service.fetch(GAME_DATE);
+
+        // then 취소된 일정 때문에 정산을 중단하거나 기록을 다시 조회하지 않는다.
+        assertThat(result).containsExactly(finished);
+        verify(records).fetch("game-1");
+    }
+
+    /** 같은 두 팀이 하루에 두 번 만나도 경기 ID가 다르면 각각의 기록을 일정 순서대로 정산한다. */
+    @Test
+    void fetch는_더블헤더의_두_경기를_일정_순서대로_반환한다() {
+        // given 두 경기의 원정팀과 홈팀은 같고 경기 ID만 다르다.
+        var first = KboScheduleGame.builder().gameId("game-2").status(KboGameStatus.FINISHED)
+                .awayTeamCode("KT").homeTeamCode("LT").build();
+        var second = KboScheduleGame.builder().gameId("game-1").status(KboGameStatus.FINISHED)
+                .awayTeamCode("KT").homeTeamCode("LT").build();
+        given(schedules.fetch(GAME_DATE, GAME_DATE)).willReturn(List.of(first, second));
+        given(records.fetch("game-2")).willReturn(record("game-2", KboGameStatus.FINISHED, true));
+        given(records.fetch("game-1")).willReturn(record(KboGameStatus.FINISHED, true));
+
+        // when 두 경기의 기록을 모은다.
+        var result = service.fetch(GAME_DATE);
+
+        // then ID로 다시 정렬하거나 한 경기로 합치지 않는다.
+        assertThat(result).extracting(KboGameRecord::getGameId).containsExactly("game-2", "game-1");
+        verify(records).fetch("game-2");
+        verify(records).fetch("game-1");
+    }
+
+    /** 중간에 다른 경기가 끼어도 같은 경기 ID가 다시 나오면 점수 중복을 막기 위해 정산을 중단한다. */
+    @Test
+    void fetch는_중복된_경기와_이후_경기의_기록을_요청하지_않는다() {
+        // given 첫 경기의 ID가 세 번째 일정에 다른 상태로 다시 나타났다.
+        var second = KboScheduleGame.builder().gameId("game-2").status(KboGameStatus.FINISHED).build();
+        var last = KboScheduleGame.builder().gameId("game-3").status(KboGameStatus.FINISHED).build();
+        given(schedules.fetch(GAME_DATE, GAME_DATE)).willReturn(List.of(
+                game(KboGameStatus.FINISHED), second, game(KboGameStatus.SUSPENDED), last));
+        given(records.fetch("game-1")).willReturn(record(KboGameStatus.FINISHED, true));
+        given(records.fetch("game-2")).willReturn(record("game-2", KboGameStatus.FINISHED, true));
+
+        // when 세 번째 일정에서 중복된 ID를 알린다.
+        assertThatThrownBy(() -> service.fetch(GAME_DATE)).isInstanceOf(IllegalStateException.class)
+                .hasMessage("정산 대상 경기 ID가 중복되었습니다. gameId=game-1");
+
+        // then 앞 두 경기만 한 번씩 조회한다.
+        verify(records).fetch("game-1");
+        verify(records).fetch("game-2");
+        verifyNoMoreInteractions(records);
+    }
+
+    /** 첫 경기의 기록이 불완전하면 뒤의 중복 오류가 앞 경기의 실패 원인을 가리지 않아야 한다. */
+    @Test
+    void fetch는_중복된_일정보다_앞선_기록_누락을_먼저_알린다() {
+        // given 일정에는 같은 ID가 두 번 나오고 첫 조회부터 양 팀 자료가 갖춰지지 않았다.
+        given(schedules.fetch(GAME_DATE, GAME_DATE)).willReturn(List.of(
+                game(KboGameStatus.FINISHED), game(KboGameStatus.FINISHED)));
+        given(records.fetch("game-1")).willReturn(record(KboGameStatus.FINISHED, false));
+
+        // when & then 첫 경기의 미확정 오류로 중단하고 다음 일정은 처리하지 않는다.
+        assertThatThrownBy(() -> service.fetch(GAME_DATE)).isInstanceOf(IllegalStateException.class)
+                .hasMessage("정산 대상 경기의 기록이 아직 준비되지 않았습니다. gameId=game-1");
+        verify(records).fetch("game-1");
+    }
+
     /** 정산할 수 없는 상태의 경기는 기록을 요청하기 전에 차단해야 한다. */
     @ParameterizedTest
     @EnumSource(value = KboGameStatus.class, names = {"READY", "PLAYING", "UNKNOWN"})
@@ -199,8 +273,12 @@ class SettlementGameRecordServiceTest {
     }
 
     private KboGameRecord record(KboGameStatus status, boolean completeBoxScore) {
+        return record("game-1", status, completeBoxScore);
+    }
+
+    private KboGameRecord record(String gameId, KboGameStatus status, boolean completeBoxScore) {
         return KboGameRecord.builder()
-                .gameId("game-1")
+                .gameId(gameId)
                 .status(status)
                 .completeBoxScore(completeBoxScore)
                 .batterRecords(List.of(KboBatterRecord.builder().playerCode("100").build()))
