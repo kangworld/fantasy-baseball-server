@@ -2,14 +2,12 @@ package com.kangworld.fantasybaseball.point.model;
 
 import java.util.function.ToIntFunction;
 
-import com.kangworld.fantasybaseball.point.util.BaseballInnings;
-
 public enum PitcherPointRecordCode implements PointRecordCode {
 
     /**
      * 아웃카운트
      */
-    PIT_OUT(record -> BaseballInnings.toOuts(record.getInn())),
+    PIT_OUT(PitcherGameRecord::getOuts),
 
     /**
      * 탈삼진
@@ -96,16 +94,14 @@ public enum PitcherPointRecordCode implements PointRecordCode {
     }
 
     private static int countQualityStart(PitcherGameRecord record) {
-        int outs = BaseballInnings.toOuts(record.getInn());
+        int outs = record.getOuts();
 
-        // QS+와 중복 방지
+        // 21아웃부터는 QS+만 적용한다.
         return outs >= 18 && outs < 21 && record.getEr() <= 3 ? 1 : 0;
     }
 
     private static int countQualityStartPlus(PitcherGameRecord record) {
-        int outs = BaseballInnings.toOuts(record.getInn());
-
-        return outs >= 21 && record.getEr() <= 3 ? 1 : 0;
+        return record.getOuts() >= 21 && record.getEr() <= 3 ? 1 : 0;
     }
 
 }

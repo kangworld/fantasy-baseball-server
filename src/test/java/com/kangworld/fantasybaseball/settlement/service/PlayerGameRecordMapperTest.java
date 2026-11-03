@@ -7,6 +7,7 @@ import java.util.List;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -24,6 +25,25 @@ class PlayerGameRecordMapperTest {
 
     @Autowired
     private PlayerGameRecordMapper mapper;
+
+    /** 아웃당 점수와 QS 판정은 KBO의 이닝 표기를 같은 아웃 수로 해석해야 한다. */
+    @ParameterizedTest
+    @CsvSource({
+            ", 0", "'', 0", "'  ', 0", "0, 0", "0 ⅓, 1", "0 2/3, 2", "1, 3", "5 ⅔, 17",
+            "6, 18", "6 1/3, 19", "6 ⅓, 19", "6 2/3, 20", "6 ⅔, 20", "7, 21", "7 ⅓, 22"
+    })
+    void toPitcherRecords는_이닝을_정산용_아웃_수로_환산한다(String innings, int outs) {
+        // given 정수 이닝과 분수 표기를 조합하고 이닝이 없는 경우도 포함한다.
+        var pitcher = KboPitcherRecord.builder().playerCode("200").inn(innings).build();
+        var game = KboGameRecord.builder().pitcherRecords(List.of(pitcher)).build();
+
+        // when KBO 투수 기록을 정산용 기록으로 바꾼다.
+        var records = mapper.toPitcherRecords(game);
+
+        // then 정수 이닝마다 3아웃을 세고 남은 아웃을 더한다.
+        assertThat(records).extracting(PitcherGameRecord::getPlayerId, PitcherGameRecord::getOuts)
+                .containsExactly(tuple(200L, outs));
+    }
 
     /** 같은 선수가 여러 번 도루에 실패해도 주루사나 다른 선수의 기록과 섞지 않는다. */
     @Test

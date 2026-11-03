@@ -7,17 +7,11 @@ import lombok.Getter;
 @Builder
 public class PitcherGameRecord {
 
-    // KBO gameId
-    private String gameId;
-    // KBO pcode를 long으로 변환한 내부 player_id
     private long playerId;
-    private String playerName;
-    // 투구 이닝 문자열
-    private String inn;
+    // 투구 이닝을 아웃 수로 환산한 값
+    private int outs;
     // 피안타
     private int hit;
-    // 실점
-    private int r;
     // 자책점
     private int er;
     // 볼넷
@@ -28,8 +22,6 @@ public class PitcherGameRecord {
     private int kk;
     // 피홈런
     private int hr;
-    // 상대 타자 수
-    private int bf;
     // 승패홀세 결과
     private String wls;
     // 폭투

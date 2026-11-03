@@ -10,6 +10,7 @@ import com.kangworld.fantasybaseball.external.kbo.model.KboGameRecord;
 import com.kangworld.fantasybaseball.external.kbo.model.KboPitcherRecord;
 import com.kangworld.fantasybaseball.point.model.BatterGameRecord;
 import com.kangworld.fantasybaseball.point.model.PitcherGameRecord;
+import com.kangworld.fantasybaseball.point.util.BaseballInnings;
 
 import lombok.extern.slf4j.Slf4j;
 
@@ -46,11 +47,7 @@ class PlayerGameRecordMapper {
 
     private BatterGameRecord toBatterRecord(KboGameRecord gameRecord, KboBatterRecord record) {
         return BatterGameRecord.builder()
-                .gameId(gameRecord.getGameId())
                 .playerId(parsePlayerId(record.getPlayerCode(), record.getName()))
-                .playerName(record.getName())
-                .pos(record.getPos())
-                .ab(record.getAb())
                 .hit(record.getHit())
                 .rbi(record.getRbi())
                 .run(record.getRun())
@@ -67,18 +64,15 @@ class PlayerGameRecordMapper {
 
     private PitcherGameRecord toPitcherRecord(KboGameRecord gameRecord, KboPitcherRecord record) {
         return PitcherGameRecord.builder()
-                .gameId(gameRecord.getGameId())
                 .playerId(parsePlayerId(record.getPlayerCode(), record.getName()))
-                .playerName(record.getName())
-                .inn(record.getInn())
+                // 아웃당 점수와 QS·QS+ 판정에 같은 아웃 수를 쓴다.
+                .outs(BaseballInnings.toOuts(record.getInn()))
                 .hit(record.getHit())
-                .r(record.getR())
                 .er(record.getEr())
                 .bb(record.getBb())
                 .bbhp(record.getBbhp())
                 .kk(record.getKk())
                 .hr(record.getHr())
-                .bf(record.getBf())
                 .wls(record.getWls())
                 // 폭투와 보크는 경기의 기타 기록에서 집계한다.
                 .wildPitch(countEtcRecord(gameRecord.getEtcRecords(), KboEtcRecordType.WILD_PITCH, record.getName()))

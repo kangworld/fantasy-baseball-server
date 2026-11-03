@@ -1,37 +1,45 @@
 package com.kangworld.fantasybaseball.point.service;
 
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
-
-import org.springframework.stereotype.Component;
+import java.util.Map;
 
 import com.kangworld.fantasybaseball.point.model.BatterGameRecord;
-import com.kangworld.fantasybaseball.point.model.CalculatedPlayerPoint;
-import com.kangworld.fantasybaseball.point.model.PointRule;
 import com.kangworld.fantasybaseball.point.model.PitcherGameRecord;
+import com.kangworld.fantasybaseball.point.model.PointRule;
 
-@Component
 public class PointCalculator {
 
-    public CalculatedPlayerPoint calculateBatter(
-            BatterGameRecord record,
-            List<PointRule> rules) {
-        // 장타는 안타 점수에 해당 장타의 추가 점수를 더한다.
-        int point = rules.stream()
-                .mapToInt(rule -> rule.pointsFor(record))
-                .sum();
+    private final List<PointRule> batterRules = new ArrayList<>();
+    private final List<PointRule> pitcherRules = new ArrayList<>();
 
-        return new CalculatedPlayerPoint(record.getGameId(), record.getPlayerId(), point);
+    public PointCalculator(List<PointRule> activeRules) {
+        // 한 번의 정산에서 모든 경기에 같은 타자·투수 배점을 적용한다.
+        for (PointRule rule : activeRules) {
+            switch (rule.getPlayerType()) {
+                case BATTER -> batterRules.add(rule);
+                case PITCHER -> pitcherRules.add(rule);
+            }
+        }
     }
 
-    public CalculatedPlayerPoint calculatePitcher(
-            PitcherGameRecord record,
-            List<PointRule> rules) {
-        // QS와 QS+의 중복 여부는 각 기록 코드가 아웃 수에 따라 판정한다.
-        int point = rules.stream()
-                .mapToInt(rule -> rule.pointsFor(record))
-                .sum();
+    public Map<Long, Integer> calculateGame(List<BatterGameRecord> batters, List<PitcherGameRecord> pitchers) {
+        Map<Long, Integer> pointsByPlayer = new HashMap<>();
 
-        return new CalculatedPlayerPoint(record.getGameId(), record.getPlayerId(), point);
+        // 타격 배점이 없어도 타석에 선 선수는 0점으로 남긴다.
+        for (BatterGameRecord batter : batters) {
+            int points = batterRules.stream().mapToInt(rule -> rule.pointsFor(batter)).sum();
+            pointsByPlayer.merge(batter.getPlayerId(), points, Integer::sum);
+        }
+
+        // 같은 경기에서 타격도 한 투수는 앞서 계산한 타격 점수에 투구 점수를 더한다.
+        for (PitcherGameRecord pitcher : pitchers) {
+            int points = pitcherRules.stream().mapToInt(rule -> rule.pointsFor(pitcher)).sum();
+            pointsByPlayer.merge(pitcher.getPlayerId(), points, Integer::sum);
+        }
+
+        return pointsByPlayer;
     }
 
 }

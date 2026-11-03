@@ -9,15 +9,7 @@ import lombok.Getter;
 @Builder
 public class BatterGameRecord {
 
-    // KBO gameId
-    private String gameId;
-    // KBO playerCode 기반 player_id
     private long playerId;
-    private String playerName;
-    // 당일 출전 포지션
-    private String pos;
-    // 타수
-    private int ab;
     // 안타
     private int hit;
     // 타점

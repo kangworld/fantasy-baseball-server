@@ -89,6 +89,35 @@ class PlayerPointSettlementServiceTest {
         assertPreviousSettlementUnchanged();
     }
 
+    /** 경기 취소 후 다시 정산하면 그 경기의 점수와 신규 출전을 지우고 전날 프로필만 이월한다. */
+    @Test
+    void settle은_취소된_경기의_점수와_출전_일수를_재정산에서_제외한다() {
+        // given 100번은 전날까지 2일간 12점을 얻었고 200번은 이날 처음 출전했다.
+        profiles.insertAll(List.of(profile(20260511, 100L, 12, 2)));
+        givenRecord(batter("100", 2), pitcher("200", "1"));
+        service.settle(SETTLEMENT_DATE, GAME_DATE);
+        var playerIds = Set.of(100L, 200L);
+        assertThat(dailyPoints.findGamePointsByPlayerIds(20260512, playerIds)).containsExactlyInAnyOrder(
+                new PlayerGamePoint(100L, "game-2", 4), new PlayerGamePoint(200L, "game-2", 3));
+        assertThat(profiles.findByDateId(20260512))
+                .extracting(PlayerProfile::getPlayerId, PlayerProfile::getPoint,
+                        PlayerProfile::getPointGameCount, PlayerProfile::getAvgPoint)
+                .containsExactlyInAnyOrder(tuple(100L, 16, 3, 5), tuple(200L, 3, 1, 3));
+
+        // when 최신 일정에서 유일한 경기가 취소돼 같은 날을 다시 정산한다.
+        given(schedules.fetchFresh(GAME_DATE)).willReturn(List.of(KboScheduleGame.builder()
+                .gameId("game-2").status(KboGameStatus.CANCELED).build()));
+        service.settle(SETTLEMENT_DATE, GAME_DATE);
+
+        // then 기록은 다시 조회하지 않는다. 100번만 남고 평균은 5점에서 전날의 6점으로 돌아간다.
+        verify(records).fetchFresh("game-2");
+        assertThat(dailyPoints.findGamePointsByPlayerIds(20260512, playerIds)).isEmpty();
+        assertThat(profiles.findByDateId(20260512))
+                .extracting(PlayerProfile::getPlayerId, PlayerProfile::getPoint, PlayerProfile::getPointGameCount,
+                        PlayerProfile::getAvgPoint, PlayerProfile::getCost)
+                .containsExactly(tuple(100L, 12, 2, 6, 10));
+    }
+
     /** 투타 양쪽에 나온 선수는 같은 경기에서 얻은 점수를 합치고 출전 횟수는 한 번만 늘린다. */
     @Test
     void settle은_같은_선수의_타격_4점과_투구_3점을_합산한다() {
