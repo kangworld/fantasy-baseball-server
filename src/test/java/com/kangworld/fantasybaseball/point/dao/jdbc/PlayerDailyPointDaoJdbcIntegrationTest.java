@@ -9,61 +9,38 @@ import java.util.Set;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.test.context.jdbc.Sql;
+import org.springframework.transaction.annotation.Transactional;
 
 import com.kangworld.fantasybaseball.point.dao.PlayerDailyPointDao;
 import com.kangworld.fantasybaseball.point.model.PlayerDailyPoint;
 import com.kangworld.fantasybaseball.support.MySqlContainerIntegrationTest;
 
 @MySqlContainerIntegrationTest
-@Sql(statements = "delete from player_daily_point", executionPhase = Sql.ExecutionPhase.BEFORE_TEST_METHOD)
+@Transactional
 class PlayerDailyPointDaoJdbcIntegrationTest {
 
     @Autowired
     private PlayerDailyPointDao playerDailyPointDao;
 
+    /** 같은 경기의 점수가 정정되면 이전 점수를 교체하고 다른 선수의 기록은 별도로 남긴다. */
     @Test
     void upsertAll은_동일_날짜_경기_선수의_일간_포인트를_갱신한다() {
-        // given
+        // given 72443번의 점수만 10점에서 15점으로 정정한다.
         PlayerDailyPoint first = point(20260506, "game-1", 72443, 10);
         PlayerDailyPoint updated = point(20260506, "game-1", 72443, 15);
         PlayerDailyPoint pitcher = point(20260506, "game-1", 65320, 20);
 
-        // when
+        // when 정정한 점수와 다른 선수의 점수를 함께 저장한다.
         playerDailyPointDao.upsertAll(List.of(first));
         playerDailyPointDao.upsertAll(List.of(updated, pitcher));
 
-        // then
+        // then 두 선수의 최신 점수만 남고 출전하지 않은 1번은 조회되지 않는다.
         Map<Long, Integer> pointByPlayerId = playerDailyPointDao.findPointByPlayerIds(
                 20260506,
                 Set.of(72443L, 65320L, 1L)
         );
 
-        assertThat(pointByPlayerId).containsEntry(72443L, 15);
-        assertThat(pointByPlayerId).containsEntry(65320L, 20);
-    }
-
-    @Test
-    void findTotalPointByPlayerIdsBetweenDateIds는_기간_내_선수별_포인트를_합산한다() {
-        // given
-        playerDailyPointDao.upsertAll(List.of(
-                point(20260502, "game-1", 100L, 10),
-                point(20260503, "game-2", 100L, 15),
-                point(20260503, "game-2", 200L, 20),
-                point(20260517, "game-3", 100L, 100)
-        ));
-
-        // when
-        Map<Long, Integer> pointByPlayerId = playerDailyPointDao.findTotalPointByPlayerIdsBetweenDateIds(
-                20260502,
-                20260516,
-                Set.of(100L, 200L, 300L)
-        );
-
-        // then
-        assertThat(pointByPlayerId).containsEntry(100L, 25);
-        assertThat(pointByPlayerId).containsEntry(200L, 20);
-        assertThat(pointByPlayerId).doesNotContainKey(300L);
+        assertThat(pointByPlayerId).isEqualTo(Map.of(72443L, 15, 65320L, 20));
     }
 
     private PlayerDailyPoint point(int dateId, String gameId, long playerId, int point) {

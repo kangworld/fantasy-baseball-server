@@ -3,7 +3,6 @@ package com.kangworld.fantasybaseball.point.dao.jdbc;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -17,6 +16,7 @@ import com.kangworld.fantasybaseball.player.model.PlayerProfile;
 import com.kangworld.fantasybaseball.player.model.PlayerStatus;
 import com.kangworld.fantasybaseball.player.model.PlayerType;
 import com.kangworld.fantasybaseball.point.dao.PlayerProfilePointDao;
+import com.kangworld.fantasybaseball.point.dao.projection.PlayerCostCandidate;
 
 import lombok.RequiredArgsConstructor;
 
@@ -67,24 +67,28 @@ public class PlayerProfilePointDaoJdbc implements PlayerProfilePointDao {
     }
 
     @Override
-    public Map<Long, PlayerType> findActivePlayerTypesByDateId(int dateId) {
+    public List<PlayerCostCandidate> findCostCandidates(int fromDateId, int targetDateId) {
+        // 기간 내 기록이 없는 선수도 남기기 위해 점수 집계 기간은 조인 조건에 둔다.
         String sql = """
-                select pp.player_id, p.player_type
+                select pp.player_id, p.player_type, sum(dp.point) as total_point
                 from player_profile pp
                 join player p on p.player_id = pp.player_id
-                where pp.date_id = :dateId
+                left join player_daily_point dp on dp.player_id = pp.player_id
+                    and dp.date_id between :fromDateId and :targetDateId
+                where pp.date_id = :targetDateId
                   and p.status = :status
+                group by pp.player_id, p.player_type
                 """;
         MapSqlParameterSource parameters = new MapSqlParameterSource()
-                .addValue("dateId", dateId)
+                .addValue("fromDateId", fromDateId)
+                .addValue("targetDateId", targetDateId)
                 .addValue("status", PlayerStatus.ACTIVE.name());
 
-        Map<Long, PlayerType> types = new HashMap<>();
-        namedParameterJdbcTemplate.query(sql, parameters, rs -> {
-            types.put(rs.getLong("player_id"), PlayerType.valueOf(rs.getString("player_type")));
-        });
-
-        return types;
+        // 기록이 없는 선수의 합계를 0점으로 바꾸면 순위에 잘못 포함된다.
+        return namedParameterJdbcTemplate.query(sql, parameters, (rs, rowNum) -> new PlayerCostCandidate(
+                rs.getLong("player_id"),
+                PlayerType.valueOf(rs.getString("player_type")),
+                rs.getObject("total_point", Integer.class)));
     }
 
     @Override

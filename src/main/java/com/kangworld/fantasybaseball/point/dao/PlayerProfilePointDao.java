@@ -5,7 +5,7 @@ import java.util.Map;
 import java.util.Set;
 
 import com.kangworld.fantasybaseball.player.model.PlayerProfile;
-import com.kangworld.fantasybaseball.player.model.PlayerType;
+import com.kangworld.fantasybaseball.point.dao.projection.PlayerCostCandidate;
 
 public interface PlayerProfilePointDao {
 
@@ -15,8 +15,8 @@ public interface PlayerProfilePointDao {
 
     List<PlayerProfile> findByDateIds(Set<Integer> dateIds);
 
-    /** 해당 날짜의 프로필이 있는 활성 선수만 코스트 산정 대상에 포함한다. */
-    Map<Long, PlayerType> findActivePlayerTypesByDateId(int dateId);
+    /** 정산일에 프로필이 있는 활성 선수별로 시작일부터 정산일까지의 점수를 합산한다. */
+    List<PlayerCostCandidate> findCostCandidates(int fromDateId, int targetDateId);
 
     void insertAll(List<PlayerProfile> profiles);
 
