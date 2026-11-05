@@ -19,6 +19,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.context.jdbc.Sql;
 import org.springframework.transaction.annotation.Transactional;
 
 import com.kangworld.fantasybaseball.external.kbo.model.KboBatterRecord;
@@ -182,6 +183,26 @@ class PlayerPointSettlementServiceTest {
         // then 타자는 안타 2점과 추가 2점, 투수는 아웃 21점과 QS+ 6점에서 자책점 9점을 뺀다.
         assertThat(dailyPoints.findGamePointsByPlayerIds(20260512, Set.of(100L, 200L)))
                 .containsExactlyInAnyOrder(new PlayerGamePoint(100L, "game-2", 4), new PlayerGamePoint(200L, "game-2", 18));
+    }
+
+    /** 활성 배점이 없어도 경기별로 0점을 저장하고 기존 타자와 신규 투수의 출전 일수를 늘린다. */
+    @Test
+    @Sql("/sql/disable-point-rules.sql")
+    void 활성_배점이_없으면_타자와_투수_모두_0점으로_출전을_기록한다() {
+        // given 기본 배점으로는 2안타를 친 타자가 4점, 1이닝을 던진 투수가 3점을 얻는다.
+        profiles.insertAll(List.of(profile(20260511, 100L, 12, 2)));
+        givenRecord(batter("100", 2), pitcher("200", "1"));
+
+        // when 모든 배점을 비활성화한 상태에서 경기를 정산한다.
+        service.settle(SETTLEMENT_DATE, GAME_DATE);
+
+        // then 타자의 평균은 6점에서 4점으로 내려가고 처음 출전한 투수의 평균은 0점이다.
+        assertThat(dailyPoints.findGamePointsByPlayerIds(20260512, Set.of(100L, 200L)))
+                .containsExactlyInAnyOrder(new PlayerGamePoint(100L, "game-2", 0), new PlayerGamePoint(200L, "game-2", 0));
+        assertThat(profiles.findByDateId(20260512))
+                .extracting(PlayerProfile::getPlayerId, PlayerProfile::getPoint,
+                        PlayerProfile::getPointGameCount, PlayerProfile::getAvgPoint)
+                .containsExactlyInAnyOrder(tuple(100L, 12, 3, 4), tuple(200L, 0, 1, 0));
     }
 
     /** 출전한 선수는 0점이어도 평균 계산에 포함하고 무출전 선수는 전날까지의 평균을 유지한다. */
